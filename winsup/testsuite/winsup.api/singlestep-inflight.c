@@ -36,7 +36,7 @@ scenario (int fd)
 }
 
 int
-main (void)
+main (int argc, char **argv)
 {
-  return ss_main ("singlestep-inflight", "inflight", scenario);
+  return ss_main (argc, argv, "singlestep-inflight", "inflight", scenario);
 }
