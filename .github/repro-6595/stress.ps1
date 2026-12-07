@@ -99,9 +99,10 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
     [void]$outT.Wait(5000); [void]$errT.Wait(5000)
     $out = if ($outT.IsCompleted) { $outT.Result } else { '' }
     $err = if ($errT.IsCompleted) { $errT.Result } else { '' }
-    $code = $null; $hex = ''
+    $code = $null; $icode = $null; $hex = ''
     if (-not $hang) {
-      $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$p.ExitCode), 0)
+      $icode = [int]$p.ExitCode
+      $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes($icode), 0)
       $hex = '0x{0:X8}' -f $code
     }
     $done = 0
@@ -112,8 +113,8 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
     $segvText = $err -match 'Segmentation fault|Bad system call|Illegal instruction'
     $class =
       if ($hang) { 'hang' }
-      elseif ($code -eq 0x80000004) { 'singlestep' }
-      elseif ($code -in 139, 11, 0xC0000005, 0x8B) { 'sigsegv' }
+      elseif ($icode -eq 0x80000004) { 'singlestep' }
+      elseif ($icode -in 139, 11, 0xC0000005, 0x8B) { 'sigsegv' }
       elseif ($code -eq 0 -and $out -match 'DONE') { 'clean' }
       elseif ($segvText) { 'sigsegv' }
       else { "other_$hex" }
