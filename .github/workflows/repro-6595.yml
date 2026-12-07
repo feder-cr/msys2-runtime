@@ -1,51 +1,33 @@
 name: repro-6595
 
-# Diagnostic workflow: builds msys-2.0.dll variants and stresses the 10 ms
-# timeout path of _cygtls::interrupt_now (a CPU hog pinned to the core of a
-# bash that receives a storm of SIGCHLD), counting how the bash runs end.
+# Diagnostic workflow: builds msys-2.0.dll variants from git refs of this
+# repository and stresses the 10 ms timeout path of _cygtls::interrupt_now (a
+# CPU hog pinned to the core of a bash that receives bursts of SIGUSR1),
+# counting how the bash runs end.  Every variant gets the same burst profile,
+# the same parameters and the same number of runs, split into shards that run
+# as separate jobs.
 
 on:
   workflow_dispatch:
     inputs:
-      variants:
-        description: 'Comma-separated: stock, instrumented, runner (the Git for Windows DLL as installed on the runner)'
-        default: 'stock,instrumented,runner'
-      fix_ref:
-        description: 'Optional branch/ref of this repository to build as variant "fix"'
-        default: ''
-      fix_patch:
-        description: 'Optional patch file (path in this branch) applied on top of main to build variant "fix"'
-        default: ''
-      profiles:
-        description: 'Comma-separated stress profiles (none, norm1, mainlow, mainlow2, mainlowN, mainlowH), or "burst" (SIGUSR1 bursts, see burst.ps1)'
-        default: 'burst'
-      fix_artifact_run:
-        description: 'Run whose artifact "install" holds the DLL of variant "fix" (usr/bin/msys-2.0.dll); empty = build the fix from fix_ref/fix_patch'
-        default: '47886797675'
-      burst_k:
-        description: 'burst profile: SIGUSR1 bursts per bash run'
-        default: '8'
-      busy_ms:
-        description: 'burst profile: milliseconds the hog spins after each release'
-        default: '3000'
-      lanes:
-        description: 'Parallel lanes, each pinned to its own core (core 0 is left free)'
+      variants_refs:
+        description: 'name=ref pairs, comma-separated (ref = branch/tag/sha of this repository, built into variant name); the entry "runner" (no ref) is the DLL installed on the runner, not built'
+        default: 'stock=main'
+      shards:
+        description: 'Shards (separate jobs) per variant'
         default: '3'
       runs:
-        description: 'bash runs per lane and profile'
-        default: '6'
-      iterations:
-        description: 'Loop iterations per bash run'
-        default: '300'
+        description: 'bash runs per shard'
+        default: '20'
+      burst_k:
+        description: 'SIGUSR1 bursts per bash run'
+        default: '8'
+      busy_ms:
+        description: 'milliseconds the hog spins after each release'
+        default: '3000'
       run_timeout:
         description: 'Seconds after which a bash run counts as a hang'
         default: '90'
-      budget_min:
-        description: 'Minutes after which a lane starts no new run'
-        default: '25'
-      build_run_id:
-        description: 'Reuse the DLL artifacts of this earlier run instead of building'
-        default: ''
   push:
     branches: [repro-6595]
 
@@ -59,81 +41,82 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run]')
     runs-on: ubuntu-latest
     outputs:
+      build: ${{ steps.m.outputs.build }}
+      has_build: ${{ steps.m.outputs.has_build }}
       variants: ${{ steps.m.outputs.variants }}
+      shards: ${{ steps.m.outputs.shards }}
     steps:
       - id: m
         env:
-          VARIANTS: ${{ inputs.variants || 'stock,instrumented,runner' }}
-          FIX_REF: ${{ inputs.fix_ref }}
-          FIX_PATCH: ${{ inputs.fix_patch }}
+          VARIANTS_REFS: ${{ inputs.variants_refs || 'stock=main' }}
+          SHARDS: ${{ inputs.shards || '3' }}
         run: |
-          v="$VARIANTS"
-          if [ -n "$FIX_REF$FIX_PATCH" ]; then v="$v,fix"; fi
-          json=$(echo "$v" | tr ',' '\n' | tr -d ' ' | awk 'NF && !seen[$0]++' | jq -R . | jq -sc .)
-          echo "variants=$json" >> "$GITHUB_OUTPUT"
-          echo "$json"
+          set -eu
+          case "$SHARDS" in ''|*[!0-9]*|0) echo "bad shards: $SHARDS"; exit 1;; esac
+          build='[]'; names='[]'
+          IFS=',' read -ra items <<< "$VARIANTS_REFS"
+          for item in "${items[@]}"; do
+            item=$(echo "$item" | tr -d ' ')
+            [ -n "$item" ] || continue
+            name=${item%%=*}
+            ref=
+            case "$item" in *=*) ref=${item#*=};; esac
+            echo "$name" | grep -Eq '^[A-Za-z0-9_-]+$' || { echo "bad variant name: $name"; exit 1; }
+            if echo "$names" | jq -e --arg n "$name" 'index($n) != null' > /dev/null; then echo "duplicate variant: $name"; exit 1; fi
+            names=$(echo "$names" | jq -c --arg n "$name" '. + [$n]')
+            if [ "$name" = runner ]; then
+              [ -z "$ref" ] || { echo "variant runner takes no ref"; exit 1; }
+            else
+              [ -n "$ref" ] || { echo "variant $name needs a ref (name=ref)"; exit 1; }
+              build=$(echo "$build" | jq -c --arg n "$name" --arg r "$ref" '. + [{name: $n, ref: $r}]')
+            fi
+          done
+          [ "$names" != '[]' ] || { echo "no variants"; exit 1; }
+          has_build=false
+          [ "$build" = '[]' ] || has_build=true
+          shards=$(jq -nc --argjson n "$SHARDS" '[range(1; $n + 1)]')
+          {
+            echo "build=$build"
+            echo "has_build=$has_build"
+            echo "variants=$names"
+            echo "shards=$shards"
+          } >> "$GITHUB_OUTPUT"
+          echo "build=$build"; echo "variants=$names"; echo "shards=$shards"
 
-  stress:
+  build:
     needs: plan
-    name: stress ${{ matrix.variant }}
+    if: needs.plan.outputs.has_build == 'true'
+    name: build ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJson(needs.plan.outputs.variants) }}
+        include: ${{ fromJson(needs.plan.outputs.build) }}
     runs-on: windows-latest
-    timeout-minutes: 150
-    env:
-      VARIANT: ${{ matrix.variant }}
+    timeout-minutes: 60
     steps:
-      - name: Checkout the harness
-        uses: actions/checkout@v7
-        with:
-          path: harness
-          sparse-checkout: |
-            .github/repro-6595
-
       - name: Checkout the source to build
-        if: matrix.variant != 'runner' && inputs.build_run_id == '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
         uses: actions/checkout@v7
         with:
           path: src
-          ref: ${{ (matrix.variant == 'fix' && inputs.fix_ref != '') && inputs.fix_ref || github.sha }}
+          ref: ${{ matrix.ref }}
 
       - name: setup-msys2
-        if: matrix.variant != 'runner' && inputs.build_run_id == '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
         uses: msys2/setup-msys2@v2
         with:
           msystem: MSYS
           update: true
           install: git msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel
 
-      - name: Apply the variant patch
-        if: (matrix.variant == 'instrumented' || (matrix.variant == 'fix' && inputs.fix_patch != '')) && inputs.build_run_id == '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
-        shell: msys2 {0}
-        working-directory: src
-        env:
-          FIX_PATCH: ${{ inputs.fix_patch }}
-        run: |
-          ws=$(cygpath "$GITHUB_WORKSPACE")
-          pwd; ls "$ws" "$ws/harness/.github/repro-6595"
-          if [ "$VARIANT" = instrumented ]; then
-            tr -d '\015' < "$ws/harness/.github/repro-6595/interrupt-now-diag.diff" | git apply --ignore-whitespace --verbose
-          else
-            tr -d '\015' < "$ws/harness/$FIX_PATCH" | git apply --ignore-whitespace --verbose
-          fi
-          git status --short
-
       - name: Build
-        if: matrix.variant != 'runner' && inputs.build_run_id == '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
         shell: msys2 {0}
         working-directory: src
         run: |
+          git log -1 --format='building %H %s'
           (cd winsup && ./autogen.sh)
-          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$GITHUB_SHA"
+          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$(git rev-parse HEAD)"
           make -j8
 
       - name: Install
-        if: matrix.variant != 'runner' && inputs.build_run_id == '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
         shell: msys2 {0}
         working-directory: src
         run: |
@@ -143,29 +126,41 @@ jobs:
           ls -l ../dll
 
       - name: Upload the DLL
-        if: matrix.variant != 'runner' && inputs.build_run_id == '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
         uses: actions/upload-artifact@v7
         with:
-          name: dll-${{ matrix.variant }}
+          name: dll-${{ matrix.name }}
           path: dll/msys-2.0.dll
 
-      - name: Download the DLL of the earlier run
-        if: matrix.variant != 'runner' && inputs.build_run_id != '' && !(matrix.variant == 'fix' && inputs.fix_artifact_run != '')
+  stress:
+    needs: [plan, build]
+    # A variant whose build failed has no artifact: its stress jobs fail at the
+    # download and the other variants go on.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    name: stress ${{ matrix.variant }} shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJson(needs.plan.outputs.variants) }}
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      VARIANT: ${{ matrix.variant }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - name: Checkout the harness
+        uses: actions/checkout@v7
+        with:
+          path: harness
+          sparse-checkout: |
+            .github/repro-6595
+
+      - name: Download the DLL
+        if: matrix.variant != 'runner'
         uses: actions/download-artifact@v8
         with:
           name: dll-${{ matrix.variant }}
           path: dll
-          run-id: ${{ inputs.build_run_id }}
-          github-token: ${{ github.token }}
-
-      - name: Download the fix DLL (install artifact)
-        if: matrix.variant == 'fix' && inputs.fix_artifact_run != ''
-        uses: actions/download-artifact@v8
-        with:
-          name: install
-          path: fixdl
-          run-id: ${{ inputs.fix_artifact_run }}
-          github-token: ${{ github.token }}
 
       - name: Prepare the runner and install the DLL
         shell: pwsh
@@ -180,103 +175,58 @@ jobs:
           Write-Host "processors: $([Environment]::ProcessorCount)"
           Write-Host "runner DLL: $((Get-FileHash "$bin\msys-2.0.dll").Hash)"
           if ($env:VARIANT -ne 'runner') {
-            Copy-Item "$bin\msys-2.0.dll" "$env:RUNNER_TEMP\orig-msys-2.0.dll"
-            if ($env:VARIANT -eq 'fix' -and '${{ inputs.fix_artifact_run }}' -ne '') {
-              $src = @(Get-ChildItem "$PWD\fixdl" -Recurse -Filter msys-2.0.dll)
-              if ($src.Count -ne 1) { throw "expected one msys-2.0.dll in the install artifact, found $($src.Count)" }
-              Write-Host "fix DLL source: $($src[0].FullName)"
-              Copy-Item $src[0].FullName "$bin\msys-2.0.dll" -Force
-            } else {
-              Copy-Item "$PWD\dll\msys-2.0.dll" "$bin\msys-2.0.dll" -Force
-            }
+            Copy-Item "$PWD\dll\msys-2.0.dll" "$bin\msys-2.0.dll" -Force
           }
           Write-Host "installed DLL: $((Get-FileHash "$bin\msys-2.0.dll").Hash)"
           $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$bin\msys-2.0.dll"))
           Write-Host "has TF6595 instrumentation: $($txt.Contains('TF6595_LOG'))"
-          if ($env:VARIANT -eq 'instrumented' -and -not $txt.Contains('TF6595_LOG')) { throw 'instrumented DLL lacks the diagnostics' }
           & "$bin\uname.exe" -a
           $un = (& "$bin\uname.exe" -r)
           $sha = (Get-FileHash -Algorithm SHA256 "$bin\msys-2.0.dll").Hash
-          Write-Host "SIDE variant=$env:VARIANT uname-r=$un dll-sha256=$sha"
-          Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY "SIDE variant=$env:VARIANT uname -r=$un msys-2.0.dll sha256=$sha`n"
+          Write-Host "SIDE variant=$env:VARIANT shard=$env:SHARD uname-r=$un dll-sha256=$sha"
+          Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY "SIDE variant=$env:VARIANT shard=$env:SHARD uname -r=$un msys-2.0.dll sha256=$sha`n"
           & "$bin\bash.exe" --version | Select-Object -First 1
           & "$bin\bash.exe" --noprofile --norc -c 'x=$(true); read a < <(echo 1); echo sanity-ok'
           if ($LASTEXITCODE -ne 0) { throw 'sanity run failed' }
 
-      - name: Smoke run
-        timeout-minutes: 2
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $bin = 'C:\Program Files\Git\usr\bin'
-          $env:N = '20'
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          $wl = "$PWD\harness\.github\repro-6595\workload.sh" -replace '\\', '/'
-          & "$bin\bash.exe" --noprofile --norc $wl
-          Write-Host "exit $LASTEXITCODE after $($sw.Elapsed.TotalSeconds) s"
-
       - name: Stress
         shell: pwsh
         env:
-          PROFILES: ${{ inputs.profiles || 'burst' }}
-          LANES: ${{ inputs.lanes || '3' }}
-          RUNS: ${{ inputs.runs || '6' }}
-          ITERS: ${{ inputs.iterations || '300' }}
-          RUN_TIMEOUT: ${{ inputs.run_timeout || '120' }}
-          BUDGET_MIN: ${{ inputs.budget_min || '25' }}
+          RUNS: ${{ inputs.runs || '20' }}
+          RUN_TIMEOUT: ${{ inputs.run_timeout || '90' }}
           BURST_K: ${{ inputs.burst_k || '8' }}
           BUSY_MS: ${{ inputs.busy_ms || '3000' }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $script = "$PWD\harness\.github\repro-6595\stress.ps1"
           $out = "$PWD\results"
           New-Item -ItemType Directory -Force $out | Out-Null
-          if ($env:PROFILES.Trim() -eq 'burst') {
-            & "$PWD\harness\.github\repro-6595\burst.ps1" -Variant $env:VARIANT -Runs ([int]$env:RUNS) -K ([int]$env:BURST_K) `
-              -BusyMs ([int]$env:BUSY_MS) -RunTimeoutSec ([int]$env:RUN_TIMEOUT) -OutDir $out
-            return
-          }
-          $ncores = [Environment]::ProcessorCount
-          $jobs = foreach ($lane in 1..[int]$env:LANES) {
-            $a = @{
-              Variant = $env:VARIANT; Lane = $lane; Core = (1 + ($lane - 1) % [Math]::Max(1, $ncores - 1))
-              Profiles = $env:PROFILES; Runs = [int]$env:RUNS; Iters = [int]$env:ITERS
-              RunTimeoutSec = [int]$env:RUN_TIMEOUT; BudgetMin = [int]$env:BUDGET_MIN; OutDir = $out
-            }
-            Start-Job -ScriptBlock { param($s, $a) & $s @a } -ArgumentList $script, $a
-          }
-          while ($jobs | Where-Object { $_.State -eq 'Running' }) {
-            $jobs | Receive-Job
-            Start-Sleep -Seconds 10
-          }
-          $jobs | Receive-Job
-          $jobs | Where-Object State -ne 'Completed' | ForEach-Object { Write-Host "::warning::job $($_.Id) ended as $($_.State)" }
+          & "$PWD\harness\.github\repro-6595\burst.ps1" -Variant $env:VARIANT -Lane ([int]$env:SHARD) -Runs ([int]$env:RUNS) `
+            -K ([int]$env:BURST_K) -BusyMs ([int]$env:BUSY_MS) -RunTimeoutSec ([int]$env:RUN_TIMEOUT) -OutDir $out
 
       - name: Summary
         if: always()
         shell: pwsh
+        env:
+          RUNS: ${{ inputs.runs || '20' }}
+          BURST_K: ${{ inputs.burst_k || '8' }}
+          BUSY_MS: ${{ inputs.busy_ms || '3000' }}
         run: |
           $md = & "$PWD\harness\.github\repro-6595\summarize.ps1" -Root "$PWD\results"
-          $head = "## repro-6595: $env:VARIANT ($env:PROFILES; lanes $env:LANES; runs $env:RUNS; iterations $env:ITERS)`n"
+          $head = "## repro-6595: $env:VARIANT shard $env:SHARD (burst; runs $env:RUNS; K $env:BURST_K; busy $env:BUSY_MS ms)`n"
           Write-Host $head; Write-Host ($md -join "`n")
           Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ($head + ($md -join "`n"))
-        env:
-          PROFILES: ${{ inputs.profiles || 'burst' }}
-          LANES: ${{ inputs.lanes || '3' }}
-          RUNS: ${{ inputs.runs || '6' }}
-          ITERS: ${{ inputs.iterations || '300' }}
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: results-${{ matrix.variant }}
+          name: results-${{ matrix.variant }}-${{ matrix.shard }}
           path: results/
           if-no-files-found: ignore
 
   summary:
-    needs: stress
-    if: ${{ !cancelled() }}
+    needs: [plan, stress]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -289,7 +239,14 @@ jobs:
           path: all
       - name: Combined summary
         shell: pwsh
+        env:
+          VARIANTS_REFS: ${{ inputs.variants_refs || 'stock=main' }}
+          SHARDS: ${{ inputs.shards || '3' }}
+          RUNS: ${{ inputs.runs || '20' }}
+          BURST_K: ${{ inputs.burst_k || '8' }}
+          BUSY_MS: ${{ inputs.busy_ms || '3000' }}
         run: |
           $md = & "$PWD\.github\repro-6595\summarize.ps1" -Root "$PWD\all"
-          Write-Host ($md -join "`n")
-          Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ("## repro-6595 combined`n" + ($md -join "`n"))
+          $head = "## repro-6595 combined`n`nvariants_refs=$env:VARIANTS_REFS; shards=$env:SHARDS; runs per shard=$env:RUNS; K=$env:BURST_K; busy=$env:BUSY_MS ms`n`n"
+          Write-Host $head; Write-Host ($md -join "`n")
+          Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ($head + ($md -join "`n"))

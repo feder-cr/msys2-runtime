@@ -19,7 +19,7 @@ $workloadFile = (Join-Path $PSScriptRoot 'workload-burst.sh').Replace('\', '/')
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $csv = Join-Path $OutDir "runs-lane$Lane.csv"
-'variant,profile,lane,run,iters_done,exit_hex,class,stackdumps,subfails,secs,ev_a,ev_b,ev_other,ev_handler,ev_nonmain,last_case,signals' |
+'variant,profile,lane,run,iters_done,exit_hex,class,stackdumps,subfails,secs,ev_a,ev_b,ev_other,ev_handler,ev_nonmain,last_case,signals,winpid' |
   Set-Content -Encoding ascii $csv
 
 # Keep this controller away from cores 1 and 2.
@@ -28,7 +28,7 @@ try {
   $ctl.ProcessorAffinity = [IntPtr]($(if ([Environment]::ProcessorCount -gt 3) { 0x9 } else { 0x1 }))
 } catch { Write-Host "controller affinity not set: $_" }
 
-function Start-Piped([string[]]$argv, [string]$dir, [bool]$stdin) {
+function Start-Piped([string[]]$argv, [string]$dir, [bool]$stdin, [string]$diagLog = '') {
   $psi = [System.Diagnostics.ProcessStartInfo]::new($BashExe)
   foreach ($a in $argv) { $psi.ArgumentList.Add($a) }
   $psi.WorkingDirectory = $dir
@@ -37,6 +37,8 @@ function Start-Piped([string[]]$argv, [string]$dir, [bool]$stdin) {
   $psi.RedirectStandardError = $true
   $psi.RedirectStandardInput = $true
   $psi.Environment['MSYS'] = 'error_start:disabled'
+  # The instrumented DLL appends its events here; other DLLs ignore it.
+  if ($diagLog) { $psi.Environment['TF6595_LOG'] = $diagLog }
   $p = [System.Diagnostics.Process]::Start($psi)
   if (-not $stdin) { $p.StandardInput.Close() }
   return $p
@@ -49,7 +51,8 @@ for ($r = 1; $r -le $Runs; $r++) {
   $ev = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset, $evName)
   $hog = $null; $sender = $null
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $p = Start-Piped @('--noprofile', '--norc', $workloadFile) $dir $false
+  $p = Start-Piped @('--noprofile', '--norc', $workloadFile) $dir $false (Join-Path $dir 'tf6595.log')
+  $winPid = $p.Id
   try { $p.ProcessorAffinity = [IntPtr]0x6 } catch { Write-Host "bash affinity: $_" }
   $outT = $p.StandardOutput.ReadToEndAsync()
   $errT = $p.StandardError.ReadToEndAsync()
@@ -135,6 +138,8 @@ while (`$true) {
     $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes($icode), 0)
     $hex = '0x{0:X8}' -f $code
   }
+  Set-Content -Encoding utf8 (Join-Path $dir 'stdout.txt') $out
+  Set-Content -Encoding utf8 (Join-Path $dir 'stderr.txt') $err
   $iters = 0; $sig = 0
   if ($out -match 'DONE i=(\d+) n=(\d+)') { $iters = [int64]$Matches[1]; $sig = [int]$Matches[2] }
   $dumps = @(Get-ChildItem $dir -Filter '*.stackdump' -ErrorAction SilentlyContinue).Count
@@ -146,7 +151,19 @@ while (`$true) {
     elseif ($code -eq 0 -and $out -match 'DONE') { 'clean' }
     elseif ($segvText) { 'sigsegv' }
     else { "other_$hex" }
-  $row = "$Variant,burst,$Lane,$r,$iters,$hex,$class,$dumps,0,$([int]$sw.Elapsed.TotalSeconds),0,0,0,0,0,,$sig"
+  # Events of the instrumented DLL: those of the target bash itself and those of its children.
+  $ea = 0; $eb = 0; $eo = 0; $eh = 0; $en = 0; $last = ''
+  $diag = Join-Path $dir 'tf6595.log'
+  if (Test-Path $diag) {
+    foreach ($l in Get-Content $diag) {
+      if ($l -notmatch '^TF6595 winpid=(\d+) .* case=(\w+) .* handler=(\d)') { continue }
+      if ([int]$Matches[1] -ne $winPid) { $en++; continue }
+      switch ($Matches[2]) { 'a' { $ea++ } 'b' { $eb++ } default { $eo++ } }
+      if ($Matches[3] -eq '1') { $eh++ }
+      $last = $Matches[2]
+    }
+  }
+  $row = "$Variant,burst,$Lane,$r,$iters,$hex,$class,$dumps,0,$([int]$sw.Elapsed.TotalSeconds),$ea,$eb,$eo,$eh,$en,$last,$sig,$winPid"
   Add-Content -Encoding ascii $csv $row
   Write-Host $row
   if ($note -or ($null -ne $senderExit -and $senderExit -ne 0)) { Write-Host "  note: $note sender_exit=$senderExit" }

@@ -5,38 +5,37 @@ if (-not $rows) { '_no results_'; return }
 $md = [System.Text.StringBuilder]::new()
 function Add-Md([string]$s) { [void]$md.AppendLine($s) }
 
-Add-Md '### Crashes per variant and profile'
+Add-Md '### Crashes per variant (all shards)'
 Add-Md ''
-Add-Md '| variant | profile | runs | iterations done | 0x80000004 | SIGSEGV | other exit | stackdumps | hangs | clean | sub-fails | signals handled |'
-Add-Md '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
-function Line($name, $profile, $set) {
+Add-Md '| variant | runs | 0x80000004 | SIGSEGV | other | hang | clean | stackdumps | signals handled |'
+Add-Md '|---|---:|---:|---:|---:|---:|---:|---:|---:|'
+function Line($name, $set) {
   $set = @($set)
   $n = $set.Count
-  $it = ($set | Measure-Object iters_done -Sum).Sum
   $ss = @($set | Where-Object class -eq 'singlestep').Count
   $sg = @($set | Where-Object class -eq 'sigsegv').Count
   $ot = @($set | Where-Object { $_.class -like 'other_*' }).Count
-  $sd = ($set | Measure-Object stackdumps -Sum).Sum
   $hg = @($set | Where-Object class -eq 'hang').Count
   $cl = @($set | Where-Object class -eq 'clean').Count
-  $sf = ($set | Measure-Object subfails -Sum).Sum
+  $sd = ($set | ForEach-Object { [int]$_.stackdumps } | Measure-Object -Sum).Sum
   $sig = ($set | ForEach-Object { [int]$_.signals } | Measure-Object -Sum).Sum
-  "| $name | $profile | $n | $it | $ss | $sg | $ot | $sd | $hg | $cl | $sf | $sig |"
+  "| $name | $n | $ss | $sg | $ot | $hg | $cl | $sd | $sig |"
 }
-foreach ($v in ($rows | Group-Object variant | Sort-Object Name)) {
-  foreach ($p in ($v.Group | Group-Object profile | Sort-Object Name)) { Add-Md (Line $v.Name $p.Name $p.Group) }
-  Add-Md (Line "**$($v.Name)**" '**all**' $v.Group)
-}
+foreach ($v in ($rows | Group-Object variant | Sort-Object Name)) { Add-Md (Line $v.Name $v.Group) }
+$shardsOf = ($rows | Group-Object variant | ForEach-Object { "$($_.Name): " + (($_.Group | Group-Object lane | Sort-Object { [int]$_.Name } | ForEach-Object { "shard $($_.Name) x$($_.Count)" }) -join ', ') }) -join '; '
+Add-Md ''
+Add-Md "Runs per shard: $shardsOf"
 $others = $rows | Where-Object { $_.class -like 'other_*' } | Group-Object variant, class
 if ($others) {
   Add-Md ''
   Add-Md ('Other exit codes: ' + (($others | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join '; '))
 }
 
-$diag = $rows | Where-Object { [int]$_.ev_a + [int]$_.ev_b + [int]$_.ev_other + [int]$_.ev_nonmain -gt 0 -or $_.variant -eq 'instrumented' }
+$diagNames = @($rows | Where-Object { [int]$_.ev_a + [int]$_.ev_b + [int]$_.ev_other + [int]$_.ev_nonmain -gt 0 } | ForEach-Object variant | Select-Object -Unique)
+$diag = $rows | Where-Object { $diagNames -contains $_.variant }
 if ($diag) {
   Add-Md ''
-  Add-Md '### Timeout-path events (instrumented DLL)'
+  Add-Md '### Timeout-path events (variants with the instrumented DLL)'
   Add-Md ''
   Add-Md 'case a = TF still set in the context read after SuspendThread (step not started); case b = TF clear and Rip in ntdll (step taken, exception in flight); other = TF clear and Rip elsewhere; handler = in_singlestep_handler was already true when logged.'
   Add-Md ''
