@@ -131,7 +131,8 @@ while (`$true) {
   $err = if ($errT.IsCompleted) { $errT.Result } else { '' }
   $code = $null; $icode = $null; $hex = ''
   if (-not $hang) {
-    $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$p.ExitCode), 0)
+    $icode = [int]$p.ExitCode
+    $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes($icode), 0)
     $hex = '0x{0:X8}' -f $code
   }
   $iters = 0; $sig = 0
