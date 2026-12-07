@@ -2,31 +2,35 @@
 
    Both tests exercise the single-step wait in _cygtls::interrupt_now().
    The DLL has a one-shot test hook for each of them (see
-   singlestep_test_hook () in exceptions.cc).  The test asks for a hook by
-   setting CYGWIN_TEST_SINGLESTEP in the environment of a child process it
-   re-executes itself as, since the DLL reads that variable once at startup.
+   singlestep_test_hook () in exceptions.cc).  The hook fires only if
+   CYGWIN_TESTING and CYGWIN_TEST_SINGLESTEP are set, and the DLL reads both
+   once at startup (initial_env () in dcrt0.cc) from the Win32 environment.
+   A child made by fork () or by fork () and exec () does not get the POSIX
+   environment as its Win32 environment, so it would never see them.  So
+   the parent sets the variables in its own Win32 environment and starts the
+   child with CreateProcess, as cygrun does.  The child is a new Cygwin
+   process that reads the full Win32 environment.
    The hook reports back through the Win32 environment variables
    CYGWIN_TEST_SINGLESTEP_HOOK and CYGWIN_TEST_SINGLESTEP_TIMEOUT.
 
    A failure of what these tests check can kill the process with
-   STATUS_SINGLE_STEP, and cygrun turns that exit code into one that looks
-   like success.  So the scenario runs in a child, and the parent decides
-   from what the child reports through a pipe plus its wait status.
+   STATUS_SINGLE_STEP (0x80000004), and cygrun turns that exit code into
+   one that looks like success.  So the scenario runs in the child, and the
+   parent decides from the exit code of the child: 0 is a pass, 1 is a
+   failure that the child explained on stderr, and anything else is a
+   failure, including 0x80000004.
 
    This file is part of Cygwin.
 
    This software is a copyrighted work licensed under the terms of the
    Cygwin license.  Please consult the file "CYGWIN_LICENSE" for details. */
 
-#include <errno.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <windows.h>
 
@@ -101,7 +105,9 @@ ss_start_target (pthread_t *t)
   return 1;
 }
 
-/* Tell the parent how the scenario ended and exit.  */
+/* Say how the scenario ended on stderr, and exit with 0 for a pass and 1 for
+   a failure.  The child passes -1 for fd; a scenario run in the parent
+   could pass a descriptor to write the result to as well.  */
 static void
 ss_report (int fd, int ok, const char *fmt, ...)
 {
@@ -113,98 +119,133 @@ ss_report (int fd, int ok, const char *fmt, ...)
   va_end (ap);
   snprintf (line, sizeof line, "RESULT %s %s", ok ? "PASS" : "FAIL", msg);
   fputs (line, stderr);
-  write (fd, line, strlen (line));
+  if (fd >= 0)
+    write (fd, line, strlen (line));
   exit (ok ? 0 : 1);
+}
+
+/* Wait for the attempt to end in the timeout the hook forces, and check that
+   the hook ran.  */
+static void
+ss_wait_for_timeout (int fd)
+{
+  char val[32], testing[32] = "", trigger[32] = "", seen[96] = "";
+  int timeout = ss_wait_env ("CYGWIN_TEST_SINGLESTEP_TIMEOUT", val,
+			     sizeof val);
+  int hook = GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_HOOK", NULL, 0);
+
+  if (timeout && hook)
+    {
+      fprintf (stderr, "the hook and the timeout ran\n");
+      return;
+    }
+  GetEnvironmentVariableA ("CYGWIN_TESTING", testing, sizeof testing);
+  GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP", trigger, sizeof trigger);
+  GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_SEEN", seen, sizeof seen);
+  ss_report (fd, 0, "the hook or the timeout did not run (hook %d, timeout %d,"
+	     " signal delivered %d, CYGWIN_TESTING \"%s\","
+	     " CYGWIN_TEST_SINGLESTEP \"%s\", seen \"%s\")\n",
+	     hook != 0, timeout, ss_signaled, testing, trigger, seen);
 }
 
 typedef void (*ss_scenario_t) (int fd);
 
 /* Parent: run the scenario in a child that has the hook enabled and decide
-   from what the child reported.  Child: run the scenario.  */
+   from its exit code.  Child ("child" argument): run the scenario.  */
 static int
 ss_main (int argc, char **argv, const char *name, const char *hook,
 	 ss_scenario_t scenario)
 {
 #ifndef __x86_64__
-  printf ("SKIP: %s: x86_64 only\n", name);
+  printf ("SKIP: %s: x86_64 only
+", name);
   return 0;
 #else
-  char exe[MAX_PATH], fdarg[16], buf[512];
-  int fds[2], status = 0, len = 0, timed_out = 0, ok;
-  ULONGLONG start;
-  pid_t pid;
+  char exe[MAX_PATH], cmd[MAX_PATH + 16];
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  DWORD res, code = 1;
 
-  if (argc > 2 && strcmp (argv[1], "child") == 0)
+  if (argc > 1 && strcmp (argv[1], "child") == 0)
     {
-      scenario (atoi (argv[2]));
+      scenario (-1);
       return 2; /* not reached: the scenario always reports */
     }
 
-  if (!GetModuleFileNameA (NULL, exe, sizeof exe) || pipe (fds) < 0)
+  if (!GetModuleFileNameA (NULL, exe, sizeof exe))
     {
-      printf ("FAIL: %s: cannot set up the child\n", name);
+      printf ("FAIL: %s: GetModuleFileName failed: %u
+", name,
+	      (unsigned) GetLastError ());
       return 1;
     }
-  setenv ("CYGWIN_TEST_SINGLESTEP", hook, 1);
-  pid = fork ();
-  if (pid < 0)
-    {
-      printf ("FAIL: %s: fork: %s\n", name, strerror (errno));
-      return 1;
-    }
-  if (pid == 0)
-    {
-      close (fds[0]);
-      snprintf (fdarg, sizeof fdarg, "%d", fds[1]);
-      execl (exe, exe, "child", fdarg, (char *) NULL);
-      _exit (127);
-    }
-  unsetenv ("CYGWIN_TEST_SINGLESTEP");
-  close (fds[1]);
+  snprintf (cmd, sizeof cmd, "\"%s\" child", exe);
 
-  start = GetTickCount64 ();
-  for (;;)
-    {
-      struct pollfd pfd = { fds[0], POLLIN, 0 };
-      ULONGLONG used = GetTickCount64 () - start;
-      int n;
+  memset (&si, 0, sizeof si);
+  memset (&pi, 0, sizeof pi);
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = GetStdHandle (STD_INPUT_HANDLE);
+  si.hStdOutput = GetStdHandle (STD_OUTPUT_HANDLE);
+  si.hStdError = GetStdHandle (STD_ERROR_HANDLE);
+  if (si.hStdInput)
+    SetHandleInformation (si.hStdInput, HANDLE_FLAG_INHERIT,
+			  HANDLE_FLAG_INHERIT);
+  if (si.hStdOutput)
+    SetHandleInformation (si.hStdOutput, HANDLE_FLAG_INHERIT,
+			  HANDLE_FLAG_INHERIT);
+  if (si.hStdError)
+    SetHandleInformation (si.hStdError, HANDLE_FLAG_INHERIT,
+			  HANDLE_FLAG_INHERIT);
 
-      if (used >= SS_PARENT_DEADLINE_MS)
-	n = 0;
-      else
-	n = poll (&pfd, 1, SS_PARENT_DEADLINE_MS - used);
-      if (n < 0 && errno == EINTR)
-	continue;
-      if (n <= 0)
-	{
-	  timed_out = 1;
-	  kill (pid, SIGKILL);
-	  break;
-	}
-      n = read (fds[0], buf + len, sizeof buf - 1 - len);
-      if (n <= 0)
-	break; /* EOF: the child is gone */
-      len += n;
-    }
-  buf[len] = '\0';
-  while (waitpid (pid, &status, 0) < 0 && errno == EINTR)
-    ;
-
-  ok = !timed_out && WIFEXITED (status) && WEXITSTATUS (status) == 0
-       && strstr (buf, "RESULT PASS") != NULL;
-  if (ok)
-    printf ("PASS: %s: %s", name, strstr (buf, "RESULT PASS") + 12);
-  else if (timed_out)
-    printf ("FAIL: %s: the child did not finish\n", name);
-  else if (WIFSIGNALED (status))
-    printf ("FAIL: %s: the child died of signal %d, reported \"%s\"\n",
-	    name, WTERMSIG (status), buf);
-  else if (strstr (buf, "RESULT FAIL"))
-    printf ("FAIL: %s: %s", name, strstr (buf, "RESULT FAIL") + 12);
-  else
-    printf ("FAIL: %s: the child exited with status 0x%x without a result"
-	    " (reported \"%s\")\n", name, WEXITSTATUS (status), buf);
+  /* The child reads these from the Win32 environment at startup.  */
+  SetEnvironmentVariableA ("CYGWIN_TESTING", "1");
+  SetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP", hook);
   fflush (stdout);
-  return !ok;
+  fflush (stderr);
+  if (!CreateProcessA (NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
+    {
+      printf ("FAIL: %s: CreateProcess failed: %u
+", name,
+	      (unsigned) GetLastError ());
+      return 1;
+    }
+  CloseHandle (pi.hThread);
+
+  res = WaitForSingleObject (pi.hProcess, SS_PARENT_DEADLINE_MS);
+  if (res == WAIT_TIMEOUT)
+    {
+      TerminateProcess (pi.hProcess, 1);
+      CloseHandle (pi.hProcess);
+      printf ("FAIL: %s: the child did not finish
+", name);
+      fflush (stdout);
+      return 1;
+    }
+  if (res != WAIT_OBJECT_0 || !GetExitCodeProcess (pi.hProcess, &code))
+    {
+      printf ("FAIL: %s: cannot wait for the child: %u
+", name,
+	      (unsigned) GetLastError ());
+      CloseHandle (pi.hProcess);
+      return 1;
+    }
+  CloseHandle (pi.hProcess);
+
+  if (code == 0)
+    printf ("PASS: %s: the child reported success
+", name);
+  else if (code == 1)
+    printf ("FAIL: %s: the child reported a failure (see above)
+", name);
+  else if (code == 0x80000004)
+    printf ("FAIL: %s: the child died with STATUS_SINGLE_STEP
+", name);
+  else
+    printf ("FAIL: %s: the child exited with code 0x%x
+", name,
+	    (unsigned) code);
+  fflush (stdout);
+  return code != 0;
 #endif
 }
