@@ -29,22 +29,7 @@ $profileTable = @{
 # The workload: asynchronous children (SIGCHLD while the main thread runs
 # bash code) mixed with command and process substitutions, and short bursts
 # of shell arithmetic so that the main thread is outside the DLL.
-$workload = @'
-i=0; y=0
-while [ "$i" -lt "$N" ]; do
-  true & true & true &
-  x=$(true); rc=$?
-  read a < <(echo 1); rc2=$?
-  if [ "$rc" -ne 0 ] || [ "$rc2" -ne 0 ]; then echo "SUBFAIL i=$i rc=$rc rc2=$rc2" >&2; fi
-  for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do y=$((y+k*k)); done
-  x=$(true)
-  i=$((i+1))
-  if [ $((i % 20)) -eq 0 ]; then echo "$i" > progress; fi
-done
-wait
-echo "$i" > progress
-echo DONE
-'@
+$workloadFile = (Join-Path $PSScriptRoot 'workload.sh').Replace('\', '/')
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $csv = Join-Path $OutDir "runs-lane$Lane.csv"
@@ -74,17 +59,19 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
     New-Item -ItemType Directory -Force $dir | Out-Null
     $diag = Join-Path $dir 'tf6595.log'
     $psi = [System.Diagnostics.ProcessStartInfo]::new($BashExe)
-    foreach ($a in '--noprofile','--norc','-c',$workload) { $psi.ArgumentList.Add($a) }
+    foreach ($a in '--noprofile','--norc',$workloadFile) { $psi.ArgumentList.Add($a) }
     $psi.WorkingDirectory = $dir
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
     $psi.Environment['N'] = "$Iters"
     $psi.Environment['TF6595_LOG'] = $diag
     $psi.Environment['MSYS'] = 'error_start:disabled'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
     try { $p.ProcessorAffinity = $mask; $p.PriorityClass = $pt.bashPrio } catch { }
+    $p.StandardInput.Close()
     $outT = $p.StandardOutput.ReadToEndAsync()
     $errT = $p.StandardError.ReadToEndAsync()
     $mainPid = $p.Id
@@ -125,6 +112,7 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
     $row = "$Variant,$prof,$Lane,$r,$done,$hex,$class,$dumps,$subfails,$([int]$sw.Elapsed.TotalSeconds),$a,$b,$o,$hs,$nm,$last"
     Add-Content -Encoding ascii $csv $row
     Write-Host $row
+    if ($class -ne 'clean') { Write-Host ("  stdout: " + $out.Substring(0, [Math]::Min(300, $out.Length))) }
     if ($class -ne 'clean' -and $err) { Write-Host ("  stderr: " + $err.Substring(0, [Math]::Min(300, $err.Length)).Replace("`n", ' | ')) }
   }
   foreach ($h in $hogs) { try { $h.Kill() } catch { } }
