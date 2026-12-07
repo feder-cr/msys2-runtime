@@ -205,6 +205,8 @@ public: /* Do NOT remove this public: line, it's a marker for gentls_offsets. */
   unsigned initialized;
   volatile bool suspend_on_exception;
   volatile bool in_singlestep_handler;
+  volatile bool singlestep_armed;
+  volatile bool singlestep_tf_ours;
 
 public: /* Do NOT remove this public: line, it's a marker for gentls_offsets. */
   void init_thread (void *, DWORD (*) (void *, void *));
