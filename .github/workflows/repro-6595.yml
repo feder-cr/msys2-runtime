@@ -94,7 +94,7 @@ jobs:
         with:
           msystem: MSYS
           update: true
-          install: msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel
+          install: git msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel
 
       - name: Apply the variant patch
         if: (matrix.variant == 'instrumented' || (matrix.variant == 'fix' && inputs.fix_patch != '')) && inputs.build_run_id == ''
@@ -103,10 +103,12 @@ jobs:
         env:
           FIX_PATCH: ${{ inputs.fix_patch }}
         run: |
+          ws=$(cygpath "$GITHUB_WORKSPACE")
+          pwd; ls "$ws" "$ws/harness/.github/repro-6595"
           if [ "$VARIANT" = instrumented ]; then
-            tr -d '\015' < ../harness/.github/repro-6595/interrupt-now-diag.patch | git apply --ignore-whitespace --verbose
+            tr -d '\015' < "$ws/harness/.github/repro-6595/interrupt-now-diag.patch" | git apply --ignore-whitespace --verbose
           else
-            tr -d '\015' < "../harness/$FIX_PATCH" | git apply --ignore-whitespace --verbose
+            tr -d '\015' < "$ws/harness/$FIX_PATCH" | git apply --ignore-whitespace --verbose
           fi
           git status --short
 
