@@ -104,9 +104,9 @@ jobs:
           FIX_PATCH: ${{ inputs.fix_patch }}
         run: |
           if [ "$VARIANT" = instrumented ]; then
-            git apply --ignore-whitespace --verbose ../harness/.github/repro-6595/interrupt-now-diag.patch
+            tr -d '\015' < ../harness/.github/repro-6595/interrupt-now-diag.patch | git apply --ignore-whitespace --verbose
           else
-            git apply --ignore-whitespace --verbose "../harness/$FIX_PATCH"
+            tr -d '\015' < "../harness/$FIX_PATCH" | git apply --ignore-whitespace --verbose
           fi
           git status --short
 
