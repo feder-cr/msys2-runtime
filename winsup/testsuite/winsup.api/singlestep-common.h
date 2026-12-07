@@ -3,8 +3,8 @@
    Both tests exercise the single-step wait in _cygtls::interrupt_now().
    The DLL has a one-shot test hook for each of them (see
    singlestep_test_hook () in exceptions.cc).  The test asks for a hook by
-   setting CYGWIN_TEST_SINGLESTEP in the environment of a child process it
-   re-executes itself as, since the DLL reads that variable once at startup.
+   setting CYGWIN_TEST_SINGLESTEP in the Win32 environment before it forks
+   the child, since the DLL reads that variable once at startup.
    The hook reports back through the Win32 environment variables
    CYGWIN_TEST_SINGLESTEP_HOOK and CYGWIN_TEST_SINGLESTEP_TIMEOUT.
 
@@ -146,30 +146,25 @@ typedef void (*ss_scenario_t) (int fd);
 /* Parent: run the scenario in a child that has the hook enabled and decide
    from what the child reported.  Child: run the scenario.  */
 static int
-ss_main (int argc, char **argv, const char *name, const char *hook,
-	 ss_scenario_t scenario)
+ss_main (const char *name, const char *hook, ss_scenario_t scenario)
 {
 #ifndef __x86_64__
   printf ("SKIP: %s: x86_64 only\n", name);
   return 0;
 #else
-  char exe[MAX_PATH], fdarg[16], buf[512];
+  char buf[512];
   int fds[2], status = 0, len = 0, timed_out = 0, ok;
   ULONGLONG start;
   pid_t pid;
 
-  if (argc > 2 && strcmp (argv[1], "child") == 0)
+  if (pipe (fds) < 0)
     {
-      scenario (atoi (argv[2]));
-      return 2; /* not reached: the scenario always reports */
-    }
-
-  if (!GetModuleFileNameA (NULL, exe, sizeof exe) || pipe (fds) < 0)
-    {
-      printf ("FAIL: %s: cannot set up the child\n", name);
+      printf ("FAIL: %s: pipe: %s\n", name, strerror (errno));
       return 1;
     }
-  setenv ("CYGWIN_TEST_SINGLESTEP", hook, 1);
+  /* The Win32 environment is what the forked child starts with, and what the
+     DLL reads.  Cygwin does not pass it on to a child it execs.  */
+  SetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP", hook);
   pid = fork ();
   if (pid < 0)
     {
@@ -179,11 +174,10 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
   if (pid == 0)
     {
       close (fds[0]);
-      snprintf (fdarg, sizeof fdarg, "%d", fds[1]);
-      execl (exe, exe, "child", fdarg, (char *) NULL);
-      _exit (127);
+      scenario (fds[1]);
+      _exit (2); /* not reached: the scenario always reports */
     }
-  unsetenv ("CYGWIN_TEST_SINGLESTEP");
+  SetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP", NULL);
   close (fds[1]);
 
   start = GetTickCount64 ();

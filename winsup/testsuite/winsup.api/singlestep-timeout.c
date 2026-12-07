@@ -67,7 +67,7 @@ scenario (int fd)
 }
 
 int
-main (int argc, char **argv)
+main (void)
 {
-  return ss_main (argc, argv, "singlestep-timeout", "timeout", scenario);
+  return ss_main ("singlestep-timeout", "timeout", scenario);
 }
