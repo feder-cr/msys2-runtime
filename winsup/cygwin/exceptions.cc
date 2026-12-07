@@ -945,8 +945,7 @@ tf6595_log (CONTEXT *cx, DWORD64 rip0, NTSTATUS status, DWORD susp,
   char buf[400];
   int len = __small_sprintf (buf,
     "TF6595 winpid=%u cygpid=%d tf=%d mod=%s base=%p off=%Y moved=%d"
-    " rip=%Y rip0=%Y handler=%d susp=%d gtc=%d status=%Y
-",
+    " rip=%Y rip0=%Y handler=%d susp=%d gtc=%d status=%Y\n",
     (unsigned) GetCurrentProcessId (), (int) myself->pid,
     (int) !!(cx->EFlags & 0x100), mod, m.AllocationBase,
     (unsigned long long) (cx->Rip - (DWORD64) m.AllocationBase),
