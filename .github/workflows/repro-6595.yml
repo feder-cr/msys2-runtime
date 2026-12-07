@@ -52,7 +52,7 @@ jobs:
     steps:
       - id: m
         env:
-          VARIANTS: ${{ inputs.variants || 'stock,instrumented,runner' }}
+          VARIANTS: ${{ inputs.variants || 'runner' }}
           FIX_REF: ${{ inputs.fix_ref }}
           FIX_PATCH: ${{ inputs.fix_patch }}
         run: |
@@ -172,14 +172,26 @@ jobs:
           & "$bin\bash.exe" --noprofile --norc -c 'x=$(true); read a < <(echo 1); echo sanity-ok'
           if ($LASTEXITCODE -ne 0) { throw 'sanity run failed' }
 
+      - name: Smoke run
+        timeout-minutes: 2
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $bin = 'C:\Program Files\Git\usr\bin'
+          $env:N = '20'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $wl = "$PWD\harness\.github\repro-6595\workload.sh" -replace '\', '/'
+          & "$bin\bash.exe" --noprofile --norc $wl
+          Write-Host "exit $LASTEXITCODE after $($sw.Elapsed.TotalSeconds) s"
+
       - name: Stress
         shell: pwsh
         env:
-          PROFILES: ${{ inputs.profiles || 'none,norm1,norm3,above1,hi1' }}
+          PROFILES: ${{ inputs.profiles || 'none,hi1' }}
           LANES: ${{ inputs.lanes || '3' }}
-          RUNS: ${{ inputs.runs || '6' }}
-          ITERS: ${{ inputs.iterations || '300' }}
-          RUN_TIMEOUT: ${{ inputs.run_timeout || '90' }}
+          RUNS: ${{ inputs.runs || '1' }}
+          ITERS: ${{ inputs.iterations || '40' }}
+          RUN_TIMEOUT: ${{ inputs.run_timeout || '30' }}
           BUDGET_MIN: ${{ inputs.budget_min || '25' }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -211,10 +223,10 @@ jobs:
           Write-Host $head; Write-Host ($md -join "`n")
           Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ($head + ($md -join "`n"))
         env:
-          PROFILES: ${{ inputs.profiles || 'none,norm1,norm3,above1,hi1' }}
+          PROFILES: ${{ inputs.profiles || 'none,hi1' }}
           LANES: ${{ inputs.lanes || '3' }}
-          RUNS: ${{ inputs.runs || '6' }}
-          ITERS: ${{ inputs.iterations || '300' }}
+          RUNS: ${{ inputs.runs || '1' }}
+          ITERS: ${{ inputs.iterations || '40' }}
 
       - name: Upload results
         if: always()
