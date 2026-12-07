@@ -983,7 +983,15 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 	  RemoveVectoredExceptionHandler (h_veh);
 	  suspend_on_exception = false;
 	  if (!NT_SUCCESS (status) || status == STATUS_TIMEOUT)
-	    return false; /* Not interrupted */
+	    {
+	      /* The thread has not run the single step yet, and the VEH that
+		 would swallow it is gone: clear TF, or its next instruction
+		 raises STATUS_SINGLE_STEP with no handler for it and the
+		 process dies with that status. */
+	      cx->EFlags &= ~0x100;
+	      SetThreadContext (*this, cx);
+	      return false; /* Not interrupted */
+	    }
 	}
 #endif
       DWORD64 &ip = cx->_CX_instPtr;
