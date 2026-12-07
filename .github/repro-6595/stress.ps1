@@ -14,16 +14,30 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-# profile name -> hog count, hog priority class, bash priority class
+# profile name -> hog count, hog process class, hog thread level, bash process
+# class, level of bash's main thread, level of its other threads (the signal
+# thread).  Effective priority = class base + level offset.
 $profileTable = @{
-  'none'   = @{ hogs = 0; hogPrio = 'Normal';      bashPrio = 'Normal' }
-  'norm1'  = @{ hogs = 1; hogPrio = 'Normal';      bashPrio = 'Normal' }
-  'norm3'  = @{ hogs = 3; hogPrio = 'Normal';      bashPrio = 'Normal' }
-  'above1' = @{ hogs = 1; hogPrio = 'AboveNormal'; bashPrio = 'Normal' }
-  'above2' = @{ hogs = 2; hogPrio = 'AboveNormal'; bashPrio = 'Normal' }
-  'hi1'    = @{ hogs = 1; hogPrio = 'High';        bashPrio = 'Normal' }
-  'hi2'    = @{ hogs = 2; hogPrio = 'High';        bashPrio = 'Normal' }
-  'hi1low' = @{ hogs = 1; hogPrio = 'High';        bashPrio = 'BelowNormal' }
+  'none'     = @{ hogs = 0; hogClass = 'Normal';      hogLevel = 'Normal';      bashClass = 'Normal'; mainLevel = 'Normal';  sigLevel = 'Normal' }
+  'norm1'    = @{ hogs = 1; hogClass = 'Normal';      hogLevel = 'Normal';      bashClass = 'Normal'; mainLevel = 'Normal';  sigLevel = 'Normal' }
+  'mainlow'  = @{ hogs = 1; hogClass = 'BelowNormal'; hogLevel = 'AboveNormal'; bashClass = 'Normal'; mainLevel = 'Lowest';  sigLevel = 'Normal' }
+  'mainlow2' = @{ hogs = 2; hogClass = 'BelowNormal'; hogLevel = 'AboveNormal'; bashClass = 'Normal'; mainLevel = 'Lowest';  sigLevel = 'Normal' }
+  'mainlowN' = @{ hogs = 1; hogClass = 'Normal';      hogLevel = 'Normal';      bashClass = 'Normal'; mainLevel = 'Lowest';  sigLevel = 'Highest' }
+  'mainlowH' = @{ hogs = 1; hogClass = 'Normal';      hogLevel = 'Normal';      bashClass = 'Normal'; mainLevel = 'BelowNormal'; sigLevel = 'AboveNormal' }
+}
+
+function Set-ThreadLevels($proc, [string]$mainLevel, [string]$otherLevel) {
+  # The main thread is the earliest one; wait briefly for the signal thread.
+  $deadline = (Get-Date).AddSeconds(3)
+  do {
+    $proc.Refresh()
+    $ths = @($proc.Threads | Sort-Object StartTime)
+    if ($ths.Count -ge 2) { break }
+    Start-Sleep -Milliseconds 20
+  } while ((Get-Date) -lt $deadline)
+  for ($k = 0; $k -lt $ths.Count; $k++) {
+    try { $ths[$k].PriorityLevel = $(if ($k -eq 0) { $mainLevel } else { $otherLevel }) } catch { }
+  }
 }
 
 # The workload: asynchronous children (SIGCHLD while the main thread runs
@@ -36,11 +50,14 @@ $csv = Join-Path $OutDir "runs-lane$Lane.csv"
 'variant,profile,lane,run,iters_done,exit_hex,class,stackdumps,subfails,secs,ev_a,ev_b,ev_other,ev_handler,ev_nonmain,last_case' |
   Set-Content -Encoding ascii $csv
 
-function Start-Hog([int]$core, [string]$prio) {
+function Start-Hog([int]$core, [string]$class, [string]$level) {
   $h = Start-Process pwsh -ArgumentList '-NoProfile','-NonInteractive','-Command','while($true){}' `
         -PassThru -WindowStyle Hidden
   $h.ProcessorAffinity = [IntPtr](1 -shl $core)
-  $h.PriorityClass = $prio
+  $h.PriorityClass = $class
+  Start-Sleep -Milliseconds 500
+  $h.Refresh()
+  foreach ($t in $h.Threads) { try { $t.PriorityLevel = $level } catch { } }
   return $h
 }
 
@@ -51,7 +68,7 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
   $pt = $profileTable[$prof]
   if (-not $pt) { throw "unknown profile $prof" }
   $hogs = @()
-  for ($h = 0; $h -lt $pt.hogs; $h++) { $hogs += Start-Hog $Core $pt.hogPrio }
+  for ($h = 0; $h -lt $pt.hogs; $h++) { $hogs += Start-Hog $Core $pt.hogClass $pt.hogLevel }
   Start-Sleep -Seconds 1
   for ($r = 1; $r -le $Runs; $r++) {
     if ((Get-Date) -gt $deadline) { Write-Host "[$Variant/$prof/L$Lane] budget exhausted before run $r"; break }
@@ -70,7 +87,8 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
     $psi.Environment['MSYS'] = 'error_start:disabled'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
-    try { $p.ProcessorAffinity = $mask; $p.PriorityClass = $pt.bashPrio } catch { }
+    try { $p.ProcessorAffinity = $mask; $p.PriorityClass = $pt.bashClass } catch { }
+    Set-ThreadLevels $p $pt.mainLevel $pt.sigLevel
     $p.StandardInput.Close()
     $outT = $p.StandardOutput.ReadToEndAsync()
     $errT = $p.StandardError.ReadToEndAsync()

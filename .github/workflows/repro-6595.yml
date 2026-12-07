@@ -17,7 +17,7 @@ on:
         description: 'Optional patch file (path in this branch) applied on top of main to build variant "fix"'
         default: ''
       profiles:
-        description: 'Comma-separated stress profiles (none, norm1, norm3, above1, above2, hi1, hi2, hi1low)'
+        description: 'Comma-separated stress profiles (none, norm1, mainlow, mainlow2, mainlowN, mainlowH)'
         default: 'none,norm1,norm3,above1,hi1'
       lanes:
         description: 'Parallel lanes, each pinned to its own core (core 0 is left free)'
@@ -187,7 +187,7 @@ jobs:
       - name: Stress
         shell: pwsh
         env:
-          PROFILES: ${{ inputs.profiles || 'norm1,norm3,above1,above2,hi1low' }}
+          PROFILES: ${{ inputs.profiles || 'mainlow,mainlow2,mainlowN,mainlowH' }}
           LANES: ${{ inputs.lanes || '3' }}
           RUNS: ${{ inputs.runs || '3' }}
           ITERS: ${{ inputs.iterations || '100' }}
@@ -223,7 +223,7 @@ jobs:
           Write-Host $head; Write-Host ($md -join "`n")
           Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ($head + ($md -join "`n"))
         env:
-          PROFILES: ${{ inputs.profiles || 'norm1,norm3,above1,above2,hi1low' }}
+          PROFILES: ${{ inputs.profiles || 'mainlow,mainlow2,mainlowN,mainlowH' }}
           LANES: ${{ inputs.lanes || '3' }}
           RUNS: ${{ inputs.runs || '3' }}
           ITERS: ${{ inputs.iterations || '100' }}
