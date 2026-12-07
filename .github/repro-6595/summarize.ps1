@@ -7,8 +7,8 @@ function Add-Md([string]$s) { [void]$md.AppendLine($s) }
 
 Add-Md '### Crashes per variant and profile'
 Add-Md ''
-Add-Md '| variant | profile | runs | iterations done | 0x80000004 | SIGSEGV | other exit | stackdumps | hangs | clean | sub-fails |'
-Add-Md '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
+Add-Md '| variant | profile | runs | iterations done | 0x80000004 | SIGSEGV | other exit | stackdumps | hangs | clean | sub-fails | signals handled |'
+Add-Md '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
 function Line($name, $profile, $set) {
   $set = @($set)
   $n = $set.Count
@@ -20,7 +20,8 @@ function Line($name, $profile, $set) {
   $hg = @($set | Where-Object class -eq 'hang').Count
   $cl = @($set | Where-Object class -eq 'clean').Count
   $sf = ($set | Measure-Object subfails -Sum).Sum
-  "| $name | $profile | $n | $it | $ss | $sg | $ot | $sd | $hg | $cl | $sf |"
+  $sig = ($set | ForEach-Object { [int]$_.signals } | Measure-Object -Sum).Sum
+  "| $name | $profile | $n | $it | $ss | $sg | $ot | $sd | $hg | $cl | $sf | $sig |"
 }
 foreach ($v in ($rows | Group-Object variant | Sort-Object Name)) {
   foreach ($p in ($v.Group | Group-Object profile | Sort-Object Name)) { Add-Md (Line $v.Name $p.Name $p.Group) }

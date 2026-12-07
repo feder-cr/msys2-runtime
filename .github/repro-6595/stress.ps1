@@ -47,7 +47,7 @@ $workloadFile = (Join-Path $PSScriptRoot 'workload.sh').Replace('\', '/')
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $csv = Join-Path $OutDir "runs-lane$Lane.csv"
-'variant,profile,lane,run,iters_done,exit_hex,class,stackdumps,subfails,secs,ev_a,ev_b,ev_other,ev_handler,ev_nonmain,last_case' |
+'variant,profile,lane,run,iters_done,exit_hex,class,stackdumps,subfails,secs,ev_a,ev_b,ev_other,ev_handler,ev_nonmain,last_case,signals' |
   Set-Content -Encoding ascii $csv
 
 function Start-Hog([int]$core, [string]$class, [string]$level) {
@@ -127,7 +127,7 @@ foreach ($prof in $Profiles.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
         $last = $Matches[2]
       }
     }
-    $row = "$Variant,$prof,$Lane,$r,$done,$hex,$class,$dumps,$subfails,$([int]$sw.Elapsed.TotalSeconds),$a,$b,$o,$hs,$nm,$last"
+    $row = "$Variant,$prof,$Lane,$r,$done,$hex,$class,$dumps,$subfails,$([int]$sw.Elapsed.TotalSeconds),$a,$b,$o,$hs,$nm,$last,0"
     Add-Content -Encoding ascii $csv $row
     Write-Host $row
     if ($class -ne 'clean') { Write-Host ("  stdout: " + $out.Substring(0, [Math]::Min(300, $out.Length))) }
