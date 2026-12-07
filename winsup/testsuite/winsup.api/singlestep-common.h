@@ -157,8 +157,7 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
 	 ss_scenario_t scenario)
 {
 #ifndef __x86_64__
-  printf ("SKIP: %s: x86_64 only
-", name);
+  printf ("SKIP: %s: x86_64 only\n", name);
   return 0;
 #else
   char exe[MAX_PATH], cmd[MAX_PATH + 16];
@@ -174,8 +173,7 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
 
   if (!GetModuleFileNameA (NULL, exe, sizeof exe))
     {
-      printf ("FAIL: %s: GetModuleFileName failed: %u
-", name,
+      printf ("FAIL: %s: GetModuleFileName failed: %u\n", name,
 	      (unsigned) GetLastError ());
       return 1;
     }
@@ -205,8 +203,7 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
   fflush (stderr);
   if (!CreateProcessA (NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
     {
-      printf ("FAIL: %s: CreateProcess failed: %u
-", name,
+      printf ("FAIL: %s: CreateProcess failed: %u\n", name,
 	      (unsigned) GetLastError ());
       return 1;
     }
@@ -217,15 +214,13 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
     {
       TerminateProcess (pi.hProcess, 1);
       CloseHandle (pi.hProcess);
-      printf ("FAIL: %s: the child did not finish
-", name);
+      printf ("FAIL: %s: the child did not finish\n", name);
       fflush (stdout);
       return 1;
     }
   if (res != WAIT_OBJECT_0 || !GetExitCodeProcess (pi.hProcess, &code))
     {
-      printf ("FAIL: %s: cannot wait for the child: %u
-", name,
+      printf ("FAIL: %s: cannot wait for the child: %u\n", name,
 	      (unsigned) GetLastError ());
       CloseHandle (pi.hProcess);
       return 1;
@@ -233,17 +228,13 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
   CloseHandle (pi.hProcess);
 
   if (code == 0)
-    printf ("PASS: %s: the child reported success
-", name);
+    printf ("PASS: %s: the child reported success\n", name);
   else if (code == 1)
-    printf ("FAIL: %s: the child reported a failure (see above)
-", name);
+    printf ("FAIL: %s: the child reported a failure (see above)\n", name);
   else if (code == 0x80000004)
-    printf ("FAIL: %s: the child died with STATUS_SINGLE_STEP
-", name);
+    printf ("FAIL: %s: the child died with STATUS_SINGLE_STEP\n", name);
   else
-    printf ("FAIL: %s: the child exited with code 0x%x
-", name,
+    printf ("FAIL: %s: the child exited with code 0x%x\n", name,
 	    (unsigned) code);
   fflush (stdout);
   return code != 0;
