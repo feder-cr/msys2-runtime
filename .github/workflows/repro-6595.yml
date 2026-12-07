@@ -106,7 +106,7 @@ jobs:
           ws=$(cygpath "$GITHUB_WORKSPACE")
           pwd; ls "$ws" "$ws/harness/.github/repro-6595"
           if [ "$VARIANT" = instrumented ]; then
-            tr -d '\015' < "$ws/harness/.github/repro-6595/interrupt-now-diag.patch" | git apply --ignore-whitespace --verbose
+            tr -d '\015' < "$ws/harness/.github/repro-6595/interrupt-now-diag.diff" | git apply --ignore-whitespace --verbose
           else
             tr -d '\015' < "$ws/harness/$FIX_PATCH" | git apply --ignore-whitespace --verbose
           fi
