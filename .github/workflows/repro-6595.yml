@@ -1,0 +1,243 @@
+name: repro-6595
+
+# Diagnostic workflow: builds msys-2.0.dll variants and stresses the 10 ms
+# timeout path of _cygtls::interrupt_now (a CPU hog pinned to the core of a
+# bash that receives a storm of SIGCHLD), counting how the bash runs end.
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: 'Comma-separated: stock, instrumented, runner (the Git for Windows DLL as installed on the runner)'
+        default: 'stock,instrumented,runner'
+      fix_ref:
+        description: 'Optional branch/ref of this repository to build as variant "fix"'
+        default: ''
+      fix_patch:
+        description: 'Optional patch file (path in this branch) applied on top of main to build variant "fix"'
+        default: ''
+      profiles:
+        description: 'Comma-separated stress profiles (none, norm1, norm3, above1, above2, hi1, hi2, hi1low)'
+        default: 'none,norm1,norm3,above1,hi1'
+      lanes:
+        description: 'Parallel lanes, each pinned to its own core (core 0 is left free)'
+        default: '3'
+      runs:
+        description: 'bash runs per lane and profile'
+        default: '6'
+      iterations:
+        description: 'Loop iterations per bash run'
+        default: '300'
+      run_timeout:
+        description: 'Seconds after which a bash run counts as a hang'
+        default: '90'
+      budget_min:
+        description: 'Minutes after which a lane starts no new run'
+        default: '25'
+      build_run_id:
+        description: 'Reuse the DLL artifacts of this earlier run instead of building'
+        default: ''
+  push:
+    branches: [repro-6595]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      variants: ${{ steps.m.outputs.variants }}
+    steps:
+      - id: m
+        env:
+          VARIANTS: ${{ inputs.variants || 'stock,instrumented,runner' }}
+          FIX_REF: ${{ inputs.fix_ref }}
+          FIX_PATCH: ${{ inputs.fix_patch }}
+        run: |
+          v="$VARIANTS"
+          if [ -n "$FIX_REF$FIX_PATCH" ]; then v="$v,fix"; fi
+          json=$(echo "$v" | tr ',' '\n' | tr -d ' ' | awk 'NF && !seen[$0]++' | jq -R . | jq -sc .)
+          echo "variants=$json" >> "$GITHUB_OUTPUT"
+          echo "$json"
+
+  stress:
+    needs: plan
+    name: stress ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJson(needs.plan.outputs.variants) }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Checkout the harness
+        uses: actions/checkout@v7
+        with:
+          path: harness
+          sparse-checkout: |
+            .github/repro-6595
+
+      - name: Checkout the source to build
+        if: matrix.variant != 'runner' && inputs.build_run_id == ''
+        uses: actions/checkout@v7
+        with:
+          path: src
+          ref: ${{ (matrix.variant == 'fix' && inputs.fix_ref != '') && inputs.fix_ref || github.sha }}
+
+      - name: setup-msys2
+        if: matrix.variant != 'runner' && inputs.build_run_id == ''
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel
+
+      - name: Apply the variant patch
+        if: (matrix.variant == 'instrumented' || (matrix.variant == 'fix' && inputs.fix_patch != '')) && inputs.build_run_id == ''
+        shell: msys2 {0}
+        working-directory: src
+        env:
+          FIX_PATCH: ${{ inputs.fix_patch }}
+        run: |
+          if [ "$VARIANT" = instrumented ]; then
+            git apply --ignore-whitespace --verbose ../harness/.github/repro-6595/interrupt-now-diag.patch
+          else
+            git apply --ignore-whitespace --verbose "../harness/$FIX_PATCH"
+          fi
+          git status --short
+
+      - name: Build
+        if: matrix.variant != 'runner' && inputs.build_run_id == ''
+        shell: msys2 {0}
+        working-directory: src
+        run: |
+          (cd winsup && ./autogen.sh)
+          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$GITHUB_SHA"
+          make -j8
+
+      - name: Install
+        if: matrix.variant != 'runner' && inputs.build_run_id == ''
+        shell: msys2 {0}
+        working-directory: src
+        run: |
+          make DESTDIR="$(pwd)"/_dest install
+          mkdir -p ../dll
+          cp _dest/usr/bin/msys-2.0.dll ../dll/msys-2.0.dll
+          ls -l ../dll
+
+      - name: Upload the DLL
+        if: matrix.variant != 'runner' && inputs.build_run_id == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: dll-${{ matrix.variant }}
+          path: dll/msys-2.0.dll
+
+      - name: Download the DLL of the earlier run
+        if: matrix.variant != 'runner' && inputs.build_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: dll-${{ matrix.variant }}
+          path: dll
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Prepare the runner and install the DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # No error-reporting UI or delay when a process dies from an exception
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f | Out-Null
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /t REG_DWORD /d 1 /f | Out-Null
+          $bin = 'C:\Program Files\Git\usr\bin'
+          Get-Process | Where-Object { $_.Path -and $_.Path -like 'C:\Program Files\Git\*' } |
+            ForEach-Object { Write-Host "stopping $($_.Path)"; $_ | Stop-Process -Force }
+          Write-Host "processors: $([Environment]::ProcessorCount)"
+          Write-Host "runner DLL: $((Get-FileHash "$bin\msys-2.0.dll").Hash)"
+          if ($env:VARIANT -ne 'runner') {
+            Copy-Item "$bin\msys-2.0.dll" "$env:RUNNER_TEMP\orig-msys-2.0.dll"
+            Copy-Item "$PWD\dll\msys-2.0.dll" "$bin\msys-2.0.dll" -Force
+          }
+          Write-Host "installed DLL: $((Get-FileHash "$bin\msys-2.0.dll").Hash)"
+          $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$bin\msys-2.0.dll"))
+          Write-Host "has TF6595 instrumentation: $($txt.Contains('TF6595_LOG'))"
+          if ($env:VARIANT -eq 'instrumented' -and -not $txt.Contains('TF6595_LOG')) { throw 'instrumented DLL lacks the diagnostics' }
+          & "$bin\uname.exe" -a
+          & "$bin\bash.exe" --version | Select-Object -First 1
+          & "$bin\bash.exe" --noprofile --norc -c 'x=$(true); read a < <(echo 1); echo sanity-ok'
+          if ($LASTEXITCODE -ne 0) { throw 'sanity run failed' }
+
+      - name: Stress
+        shell: pwsh
+        env:
+          PROFILES: ${{ inputs.profiles || 'none,norm1,norm3,above1,hi1' }}
+          LANES: ${{ inputs.lanes || '3' }}
+          RUNS: ${{ inputs.runs || '6' }}
+          ITERS: ${{ inputs.iterations || '300' }}
+          RUN_TIMEOUT: ${{ inputs.run_timeout || '90' }}
+          BUDGET_MIN: ${{ inputs.budget_min || '25' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = "$PWD\harness\.github\repro-6595\stress.ps1"
+          $out = "$PWD\results"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $ncores = [Environment]::ProcessorCount
+          $jobs = foreach ($lane in 1..[int]$env:LANES) {
+            $a = @{
+              Variant = $env:VARIANT; Lane = $lane; Core = (1 + ($lane - 1) % [Math]::Max(1, $ncores - 1))
+              Profiles = $env:PROFILES; Runs = [int]$env:RUNS; Iters = [int]$env:ITERS
+              RunTimeoutSec = [int]$env:RUN_TIMEOUT; BudgetMin = [int]$env:BUDGET_MIN; OutDir = $out
+            }
+            Start-Job -ScriptBlock { param($s, $a) & $s @a } -ArgumentList $script, $a
+          }
+          while ($jobs | Where-Object { $_.State -eq 'Running' }) {
+            $jobs | Receive-Job
+            Start-Sleep -Seconds 10
+          }
+          $jobs | Receive-Job
+          $jobs | Where-Object State -ne 'Completed' | ForEach-Object { Write-Host "::warning::job $($_.Id) ended as $($_.State)" }
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $md = & "$PWD\harness\.github\repro-6595\summarize.ps1" -Root "$PWD\results"
+          $head = "## repro-6595: $env:VARIANT ($env:PROFILES; lanes $env:LANES; runs $env:RUNS; iterations $env:ITERS)`n"
+          Write-Host $head; Write-Host ($md -join "`n")
+          Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ($head + ($md -join "`n"))
+        env:
+          PROFILES: ${{ inputs.profiles || 'none,norm1,norm3,above1,hi1' }}
+          LANES: ${{ inputs.lanes || '3' }}
+          RUNS: ${{ inputs.runs || '6' }}
+          ITERS: ${{ inputs.iterations || '300' }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.variant }}
+          path: results/
+          if-no-files-found: ignore
+
+  summary:
+    needs: stress
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/repro-6595
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          path: all
+      - name: Combined summary
+        shell: pwsh
+        run: |
+          $md = & "$PWD\.github\repro-6595\summarize.ps1" -Root "$PWD\all"
+          Write-Host ($md -join "`n")
+          Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ("## repro-6595 combined`n" + ($md -join "`n"))
