@@ -2,7 +2,7 @@ diff --git a/winsup/cygwin/exceptions.cc b/winsup/cygwin/exceptions.cc
 index 9d724c236..99f0e141e 100644
 --- a/winsup/cygwin/exceptions.cc
 +++ b/winsup/cygwin/exceptions.cc
-@@ -918,6 +918,45 @@ sig_handle_tty_stop (int sig, siginfo_t *, void *)
+@@ -918,6 +918,44 @@ sig_handle_tty_stop (int sig, siginfo_t *, void *)
  } /* end extern "C" */
  
  #ifdef __x86_64__
@@ -27,8 +27,7 @@ index 9d724c236..99f0e141e 100644
 +  char buf[320];
 +  int len = __small_sprintf (buf,
 +    "TF6595 winpid=%u cygpid=%d case=%s tf=%d ntdll=%d moved=%d handler=%d"
-+    " gtc=%d susp=%d status=%Y eflags=%Y rip=%Y rip0=%Y
-+",
++    " gtc=%d susp=%d status=%Y eflags=%Y rip=%Y rip0=%Y\n",
 +    (unsigned) GetCurrentProcessId (), (int) myself->pid, kind, (int) tf,
 +    (int) in_ntdll, (int) (cx->Rip != rip0), (int) handler_seen,
 +    (int) got_ctx, (int) susp, (unsigned long long) (ULONG) status,
@@ -48,7 +47,7 @@ index 9d724c236..99f0e141e 100644
  static LONG CALLBACK
  singlestep_handler (EXCEPTION_POINTERS *ep)
  {
-@@ -962,6 +1001,7 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
+@@ -962,6 +1000,7 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
        if (!inside_kernel (cx, true))
  	{
  	  HANDLE h_veh = AddVectoredExceptionHandler (0, singlestep_handler);
@@ -56,7 +55,7 @@ index 9d724c236..99f0e141e 100644
  	  cx->EFlags |= 0x100; /* Set TF (setup single step execution) */
  	  SetThreadContext (*this, cx);
  	  suspend_on_exception = true;
-@@ -978,12 +1018,16 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
+@@ -978,12 +1017,16 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
  	      if (status == STATUS_TIMEOUT)
  		break;
  	    }
