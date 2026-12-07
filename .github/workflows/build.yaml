@@ -1,6 +1,9 @@
 name: build
 
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: [repro-6595]
+  pull_request:
 
 permissions:
   contents: read
