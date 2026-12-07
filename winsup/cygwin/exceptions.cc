@@ -918,6 +918,52 @@ sig_handle_tty_stop (int sig, siginfo_t *, void *)
 } /* end extern "C" */
 
 #ifdef __x86_64__
+/* Diagnostic only (6595): record the state of the target thread on the
+   timeout path of interrupt_now.  Appends one line to the file named by the
+   TF6595_LOG environment variable; does not change any state.  */
+static void
+tf6595_log (CONTEXT *cx, DWORD64 rip0, NTSTATUS status, DWORD susp,
+	    BOOL got_ctx, bool handler_seen)
+{
+  char path[MAX_PATH];
+  DWORD n = GetEnvironmentVariableA ("TF6595_LOG", path, sizeof path);
+  if (!n || n >= sizeof path)
+    return;
+  MEMORY_BASIC_INFORMATION m;
+  memset (&m, 0, sizeof m);
+  const char *mod = "other";
+  if (VirtualQuery ((LPCVOID) cx->Rip, &m, sizeof m))
+    {
+      HMODULE h = (HMODULE) m.AllocationBase;
+      if (h == hntdll)
+	mod = "ntdll";
+      else if (h == cygwin_hmodule)
+	mod = "cygwin";
+      else if (h == user_data->hmodule)
+	mod = "exe";
+    }
+  char buf[400];
+  int len = __small_sprintf (buf,
+    "TF6595 winpid=%u cygpid=%d tf=%d mod=%s base=%p off=%Y moved=%d"
+    " rip=%Y rip0=%Y handler=%d susp=%d gtc=%d status=%Y
+",
+    (unsigned) GetCurrentProcessId (), (int) myself->pid,
+    (int) !!(cx->EFlags & 0x100), mod, m.AllocationBase,
+    (unsigned long long) (cx->Rip - (DWORD64) m.AllocationBase),
+    (int) (cx->Rip != rip0), (unsigned long long) cx->Rip,
+    (unsigned long long) rip0, (int) handler_seen, (int) susp,
+    (int) got_ctx, (unsigned long long) (ULONG) status);
+  HANDLE h = CreateFileA (path, FILE_APPEND_DATA,
+			  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+			  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE)
+    {
+      DWORD w;
+      WriteFile (h, buf, len, &w, NULL);
+      CloseHandle (h);
+    }
+}
+
 static LONG CALLBACK
 singlestep_handler (EXCEPTION_POINTERS *ep)
 {
@@ -962,6 +1008,7 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
       if (!inside_kernel (cx, true))
 	{
 	  HANDLE h_veh = AddVectoredExceptionHandler (0, singlestep_handler);
+	  DWORD64 tf6595_rip0 = cx->Rip;
 	  cx->EFlags |= 0x100; /* Set TF (setup single step execution) */
 	  SetThreadContext (*this, cx);
 	  suspend_on_exception = true;
@@ -978,8 +1025,9 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 	      if (status == STATUS_TIMEOUT)
 		break;
 	    }
-	  SuspendThread (*this);
-	  GetThreadContext (*this, cx);
+	  DWORD tf6595_susp = SuspendThread (*this);
+	  BOOL tf6595_gtc = GetThreadContext (*this, cx);
+	  bool tf6595_handler = in_singlestep_handler;
 	  RemoveVectoredExceptionHandler (h_veh);
 	  suspend_on_exception = false;
 	  if (!NT_SUCCESS (status) || status == STATUS_TIMEOUT)
@@ -988,6 +1036,8 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 		 would swallow it is gone: clear TF, or its next instruction
 		 raises STATUS_SINGLE_STEP with no handler for it and the
 		 process dies with that status. */
+	      tf6595_log (cx, tf6595_rip0, status, tf6595_susp, tf6595_gtc,
+			  tf6595_handler);
 	      cx->EFlags &= ~0x100;
 	      SetThreadContext (*this, cx);
 	      return false; /* Not interrupted */
