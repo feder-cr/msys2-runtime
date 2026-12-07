@@ -187,11 +187,11 @@ jobs:
       - name: Stress
         shell: pwsh
         env:
-          PROFILES: ${{ inputs.profiles || 'none,hi1' }}
+          PROFILES: ${{ inputs.profiles || 'norm1,norm3,above1,above2,hi1low' }}
           LANES: ${{ inputs.lanes || '3' }}
-          RUNS: ${{ inputs.runs || '1' }}
-          ITERS: ${{ inputs.iterations || '40' }}
-          RUN_TIMEOUT: ${{ inputs.run_timeout || '30' }}
+          RUNS: ${{ inputs.runs || '3' }}
+          ITERS: ${{ inputs.iterations || '100' }}
+          RUN_TIMEOUT: ${{ inputs.run_timeout || '60' }}
           BUDGET_MIN: ${{ inputs.budget_min || '25' }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -223,10 +223,10 @@ jobs:
           Write-Host $head; Write-Host ($md -join "`n")
           Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY ($head + ($md -join "`n"))
         env:
-          PROFILES: ${{ inputs.profiles || 'none,hi1' }}
+          PROFILES: ${{ inputs.profiles || 'norm1,norm3,above1,above2,hi1low' }}
           LANES: ${{ inputs.lanes || '3' }}
-          RUNS: ${{ inputs.runs || '1' }}
-          ITERS: ${{ inputs.iterations || '40' }}
+          RUNS: ${{ inputs.runs || '3' }}
+          ITERS: ${{ inputs.iterations || '100' }}
 
       - name: Upload results
         if: always()
