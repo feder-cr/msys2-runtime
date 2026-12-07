@@ -972,6 +972,14 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 {
   bool interrupted;
 
+  if (_cygwin_testing && _cygwin_test_singlestep) /* DIAG */
+    {
+      char b[64];
+      __small_sprintf (b, "incyg=%u kernel=%d kernel2=%d", incyg,
+		       inside_kernel (cx), inside_kernel (cx, true));
+      SetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_SEEN", b);
+    }
+
   /* Delay the interrupt if we are
      1) somehow inside the DLL
      2) in a Windows DLL.  */

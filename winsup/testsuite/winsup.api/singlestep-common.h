@@ -117,6 +117,30 @@ ss_report (int fd, int ok, const char *fmt, ...)
   exit (ok ? 0 : 1);
 }
 
+/* Wait for the attempt to end in the timeout the hook forces, and check that
+   the hook ran.  */
+static void
+ss_wait_for_timeout (int fd)
+{
+  char val[32], testing[32] = "", trigger[32] = "", seen[96] = "";
+  int timeout = ss_wait_env ("CYGWIN_TEST_SINGLESTEP_TIMEOUT", val,
+			     sizeof val);
+  int hook = GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_HOOK", NULL, 0);
+
+  if (timeout && hook)
+    {
+      fprintf (stderr, "the hook and the timeout ran\n");
+      return;
+    }
+  GetEnvironmentVariableA ("CYGWIN_TESTING", testing, sizeof testing);
+  GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP", trigger, sizeof trigger);
+  GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_SEEN", seen, sizeof seen);
+  ss_report (fd, 0, "the hook or the timeout did not run (hook %d, timeout %d,"
+	     " signal delivered %d, CYGWIN_TESTING \"%s\","
+	     " CYGWIN_TEST_SINGLESTEP \"%s\", seen \"%s\")\n",
+	     hook != 0, timeout, ss_signaled, testing, trigger, seen);
+}
+
 typedef void (*ss_scenario_t) (int fd);
 
 /* Parent: run the scenario in a child that has the hook enabled and decide

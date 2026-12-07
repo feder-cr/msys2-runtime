@@ -23,7 +23,6 @@ scenario (int fd)
   pthread_t t;
   HANDLE h;
   CONTEXT ctx;
-  char val[32];
   DWORD prev;
   int tf, ok = 1;
 
@@ -35,11 +34,7 @@ scenario (int fd)
 
   pthread_kill (t, SIGUSR1);
 
-  /* The attempt is over when interrupt_now() reports the timeout.  */
-  if (!ss_wait_env ("CYGWIN_TEST_SINGLESTEP_TIMEOUT", val, sizeof val)
-      || !GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_HOOK", NULL, 0))
-    ss_report (fd, 0, "the hook or the timeout did not run\n");
-  fprintf (stderr, "the hook and the timeout ran\n");
+  ss_wait_for_timeout (fd);
 
   /* Take our own suspension, to look at a target that stays put.  The hook's
      one is still on it.  */

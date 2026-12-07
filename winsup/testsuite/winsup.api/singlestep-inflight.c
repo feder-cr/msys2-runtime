@@ -19,17 +19,13 @@ static void
 scenario (int fd)
 {
   pthread_t t;
-  char val[32];
 
   if (!ss_start_target (&t))
     ss_report (fd, 0, "cannot start the target thread\n");
 
   pthread_kill (t, SIGUSR1);
 
-  if (!ss_wait_env ("CYGWIN_TEST_SINGLESTEP_TIMEOUT", val, sizeof val)
-      || !GetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_HOOK", NULL, 0))
-    ss_report (fd, 0, "the hook or the timeout did not run\n");
-  fprintf (stderr, "the hook and the timeout ran\n");
+  ss_wait_for_timeout (fd);
 
   if (!ss_wait_flag (&ss_signaled))
     ss_report (fd, 0, "the signal was not delivered\n");
