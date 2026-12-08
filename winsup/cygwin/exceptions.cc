@@ -918,9 +918,43 @@ sig_handle_tty_stop (int sig, siginfo_t *, void *)
 } /* end extern "C" */
 
 #ifdef __x86_64__
+/* TEST HOOKS for winsup.api/singlestep-timeout.c and singlestep-inflight.c.
+   They do nothing unless _cygwin_testing is set and the test that spawned
+   this process asked for one by setting CYGWIN_TEST_SINGLESTEP, which
+   initial_env() reads once into _cygwin_test_singlestep.  A hook fires once.
+   It reports back through Win32 environment variables, which the test
+   reads with GetEnvironmentVariableA().  */
+enum { SS_TEST_TIMEOUT = 1, SS_TEST_INFLIGHT = 2 };
+static volatile bool NO_COPY singlestep_test_fired;
+
+static bool
+singlestep_test_hook (int which)
+{
+  if (!_cygwin_testing || _cygwin_test_singlestep != which)
+    return false;
+  _cygwin_test_singlestep = 0;
+  singlestep_test_fired = true;
+  SetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_HOOK", "1");
+  return true;
+}
+
+/* interrupt_now() gave up waiting for the single step. */
+static void
+singlestep_test_timed_out ()
+{
+  if (singlestep_test_fired)
+    SetEnvironmentVariableA ("CYGWIN_TEST_SINGLESTEP_TIMEOUT", "1");
+}
+
 static LONG CALLBACK
 singlestep_handler (EXCEPTION_POINTERS *ep)
 {
+  /* TEST HOOK: arrive late, after interrupt_now() has given up waiting,
+     i.e. has cleared suspend_on_exception.  The bound keeps a broken hook
+     from hanging the test.  */
+  if (_my_tls.suspend_on_exception && singlestep_test_hook (SS_TEST_INFLIGHT))
+    for (int n = 0; _my_tls.suspend_on_exception && n < 5000; n++)
+      Sleep (1);
   if (_my_tls.suspend_on_exception)
     {
       _my_tls.in_singlestep_handler = true;
@@ -968,6 +1002,9 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 	  in_singlestep_handler = false;
 	  bool bool_false = false;
 	  NTSTATUS status = STATUS_SUCCESS;
+	  /* TEST HOOK: the ResumeThread below leaves the thread suspended.  */
+	  if (singlestep_test_hook (SS_TEST_TIMEOUT))
+	    SuspendThread (*this);
 	  ResumeThread (*this);
 	  while (!in_singlestep_handler && NT_SUCCESS (status))
 	    {
@@ -983,7 +1020,10 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 	  RemoveVectoredExceptionHandler (h_veh);
 	  suspend_on_exception = false;
 	  if (!NT_SUCCESS (status) || status == STATUS_TIMEOUT)
-	    return false; /* Not interrupted */
+	    {
+	      singlestep_test_timed_out (); /* TEST HOOK */
+	      return false; /* Not interrupted */
+	    }
 	}
 #endif
       DWORD64 &ip = cx->_CX_instPtr;
