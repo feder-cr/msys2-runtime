@@ -43,19 +43,18 @@ jobs:
 
       - name: Run the two single-step tests
         shell: msys2 {0}
-        run: >-
-          export PATH=/usr/bin:$WINDIR/system32 &&
-          export MAKEFLAGS=-j8 &&
-          export MSYS=winsymlinks:native &&
-          WINSUP=$PWD/x86_64-pc-cygwin/winsup &&
-          mkdir -p "$WINSUP/testsuite/testinst/etc" &&
-          test_root=$(cygpath -m "$WINSUP/testsuite/testinst") &&
-          fstab=$WINSUP/testsuite/testinst/etc/fstab &&
-          printf '%s / auto acl,override 0 0\n' "$test_root" > "$fstab" &&
-          printf 'none / cygdrive acl,posix=0 0 0\n' >> "$fstab" &&
-          (cd $WINSUP/testsuite &&
-           make check AM_COLOR_TESTS=no
-             TESTS="winsup.api/singlestep-timeout.exe winsup.api/singlestep-inflight.exe")
+        run: |
+          export PATH=/usr/bin:$WINDIR/system32
+          export MAKEFLAGS=-j8
+          export MSYS=winsymlinks:native
+          WINSUP=$PWD/x86_64-pc-cygwin/winsup
+          mkdir -p "$WINSUP/testsuite/testinst/etc"
+          test_root=$(cygpath -m "$WINSUP/testsuite/testinst")
+          fstab=$WINSUP/testsuite/testinst/etc/fstab
+          printf '%s / auto acl,override 0 0\n' "$test_root" > "$fstab"
+          printf 'none / cygdrive acl,posix=0 0 0\n' >> "$fstab"
+          cd "$WINSUP/testsuite"
+          make check AM_COLOR_TESTS=no TESTS="winsup.api/singlestep-timeout.exe winsup.api/singlestep-inflight.exe"
 
       - name: Print the test logs
         if: always()
