@@ -1003,10 +1003,12 @@ singlestep_handler (EXCEPTION_POINTERS *ep)
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
-/* Registered once, never removed: a step still in flight when
-   interrupt_now() gives up must find the handler in place.  Only called from
-   interrupt_now(), in the signal thread, under the target's tls lock, so no
-   locking is needed.  NO_COPY, as a forked child does not inherit the
+/* Registered on the first interrupt_now() that needs it and kept while the
+   DLL is loaded: a step still in flight when interrupt_now() gives up must
+   find the handler in place.  Registered only from interrupt_now(), in the
+   signal thread, under the target's tls lock, so no locking is needed;
+   removed only by singlestep_handler_unregister() when the DLL is unloaded
+   with FreeLibrary.  NO_COPY, as a forked child does not inherit the
    registration. */
 static PVOID NO_COPY singlestep_veh;
 
@@ -1016,6 +1018,18 @@ register_singlestep_handler ()
   if (!singlestep_veh)
     singlestep_veh = AddVectoredExceptionHandler (0, singlestep_handler);
   return singlestep_veh != NULL;
+}
+
+/* The handler lives in this DLL, so it must not stay registered after the
+   DLL has been unloaded with FreeLibrary. */
+void
+singlestep_handler_unregister ()
+{
+  if (singlestep_veh)
+    {
+      RemoveVectoredExceptionHandler (singlestep_veh);
+      singlestep_veh = NULL;
+    }
 }
 #endif
 
