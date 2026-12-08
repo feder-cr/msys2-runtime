@@ -30,12 +30,27 @@
    The test skips (exit code 77) when its precondition is not reached: the
    signal was not delivered to the spinning pthread within 10 seconds, or it
    was delivered on another thread.  In that case the handler was never
-   registered and a clean exit means nothing. */
+   registered and a clean exit means nothing.
+
+   DIAGNOSTIC VERSION: the parent runs the child three times, with the modes
+   alarm (the pthread calls alarm (1)), kill (the loading thread calls kill
+   (getpid (), SIGALRM)) and pthread_kill (the loading thread calls
+   pthread_kill (thread, SIGALRM)), and the pthread prints the state of the
+   signal machinery of the DLL to stderr after its spin loop. */
 
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Cygwin's struct itimerval on x86_64: four 8-byte longs.  */
+struct cyg_itimerval
+{
+  long long it_interval_sec;
+  long long it_interval_usec;
+  long long it_value_sec;
+  long long it_value_usec;
+};
 
 typedef void (*handler_t) (int);
 typedef handler_t (*signal_fn) (int, handler_t);
@@ -43,8 +58,17 @@ typedef unsigned (*alarm_fn) (unsigned);
 typedef void (*init_fn) (void);
 typedef int (*pthread_create_fn) (void **, const void *, void *(*) (void *),
 				  void *);
+typedef int (*kill_fn) (int, int);
+typedef int (*getpid_fn) (void);
+typedef int (*pthread_kill_fn) (void *, int);
+typedef int *(*errno_fn) (void);
+typedef int (*sigpending_fn) (unsigned long long *);
+typedef int (*pthread_sigmask_fn) (int, const unsigned long long *,
+				   unsigned long long *);
+typedef int (*getitimer_fn) (int, cyg_itimerval *);
 
 #define SIGALRM_NUM 14
+#define CYG_SIG_BLOCK 1
 #define SKIP 77
 
 static volatile DWORD handler_tid;
@@ -52,6 +76,10 @@ static volatile int got_signal;
 static volatile DWORD spin_tid;
 static volatile HANDLE spin_handle;
 static alarm_fn alrm;
+static sigpending_fn sigpending_p;
+static pthread_sigmask_fn pthread_sigmask_p;
+static getitimer_fn getitimer_p;
+static bool alarm_mode;
 
 /* Cygwin puts its TLS at the top of the stack of the thread that loads the
    DLL, and needs __CYGTLS_PADSIZE__ (12800) bytes there.  Reserve more than
@@ -102,7 +130,8 @@ spin_thread (void *)
   spin_tid = GetCurrentThreadId ();
   spin_handle = self;
 
-  alrm (1);
+  if (alarm_mode)
+    alrm (1);
 
   /* Spin with no call into the DLL and no Windows call on every iteration.  */
   DWORD start = GetTickCount ();
@@ -111,16 +140,56 @@ spin_thread (void *)
     if ((++n & 0xfffff) == 0 && GetTickCount () - start > 10000)
       break;
 
+  /* Diagnostics: the state of the signal machinery as seen by this thread.  */
+  unsigned long long pending = 0;
+  unsigned long long blocked = 0;
+  if (sigpending_p)
+    sigpending_p (&pending);
+  if (pthread_sigmask_p)
+    pthread_sigmask_p (CYG_SIG_BLOCK, NULL, &blocked);
+  fprintf (stderr, "pthread: got_signal %d handler_tid %lu spin_tid %lu "
+		   "pending 0x%llx blocked 0x%llx\n",
+	   (int) got_signal, (unsigned long) handler_tid,
+	   (unsigned long) spin_tid, pending, blocked);
+  fflush (stderr);
+
+  if (alarm_mode)
+    {
+      cyg_itimerval itv;
+      memset (&itv, 0, sizeof itv);
+      int ret = getitimer_p ? getitimer_p (0 /* ITIMER_REAL */, &itv) : -2;
+      fprintf (stderr, "pthread: itimer it_value %lld s %lld us "
+		       "(getitimer returned %d)\n",
+	       itv.it_value_sec, itv.it_value_usec, ret);
+      fflush (stderr);
+    }
+
   return NULL;
 }
 
 static int
-child (const char *dll)
+child (const char *mode, const char *dll)
 {
+  bool do_kill = false;
+  bool do_pthread_kill = false;
+
+  if (strcmp (mode, "alarm") == 0)
+    alarm_mode = true;
+  else if (strcmp (mode, "kill") == 0)
+    do_kill = true;
+  else if (strcmp (mode, "pthread_kill") == 0)
+    do_pthread_kill = true;
+  else
+    {
+      fprintf (stderr, "unknown mode %s\n", mode);
+      return 2;
+    }
+
   HMODULE h = LoadLibraryA (dll);
   if (!h)
     {
-      fprintf (stderr, "LoadLibrary (%s) failed: %lu\n", dll, GetLastError ());
+      fprintf (stderr, "LoadLibrary (%s) failed: %lu\n", dll,
+	       (unsigned long) GetLastError ());
       return 2;
     }
 
@@ -132,12 +201,35 @@ child (const char *dll)
     (reinterpret_cast<void *> (GetProcAddress (h, "alarm")));
   pthread_create_fn pt_create = reinterpret_cast<pthread_create_fn>
     (reinterpret_cast<void *> (GetProcAddress (h, "pthread_create")));
+  kill_fn kill_p = reinterpret_cast<kill_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "kill")));
+  getpid_fn getpid_p = reinterpret_cast<getpid_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "getpid")));
+  pthread_kill_fn pt_kill = reinterpret_cast<pthread_kill_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "pthread_kill")));
+  errno_fn errno_p = reinterpret_cast<errno_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "__errno")));
+  sigpending_p = reinterpret_cast<sigpending_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "sigpending")));
+  pthread_sigmask_p = reinterpret_cast<pthread_sigmask_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "pthread_sigmask")));
+  getitimer_p = reinterpret_cast<getitimer_fn>
+    (reinterpret_cast<void *> (GetProcAddress (h, "getitimer")));
   if (!dll_init || !sig || !alrm || !pt_create)
     {
       fprintf (stderr, "cannot find msys_dll_init, signal, alarm or "
 			"pthread_create\n");
       return 2;
     }
+  if ((do_kill && (!kill_p || !getpid_p || !errno_p))
+      || (do_pthread_kill && (!pt_kill || !errno_p)))
+    {
+      fprintf (stderr, "cannot find kill, getpid, pthread_kill or __errno\n");
+      return 2;
+    }
+  if (!sigpending_p || !pthread_sigmask_p || !getitimer_p)
+    fprintf (stderr, "warning: sigpending, pthread_sigmask or getitimer "
+		     "not found\n");
 
   /* Initialize Cygwin for this thread.  Once this has returned, the thread
      is no longer initialized and is not a target for signals.  */
@@ -145,11 +237,35 @@ child (const char *dll)
 
   sig (SIGALRM_NUM, alarm_handler);
 
-  void *thread;
+  void *thread = NULL;
   if (pt_create (&thread, NULL, spin_thread, NULL) != 0)
     {
       fprintf (stderr, "pthread_create failed\n");
       return 2;
+    }
+
+  if (do_kill || do_pthread_kill)
+    {
+      /* Wait until the pthread is running, give it time to enter its spin
+	 loop, then send the signal from this thread.  */
+      for (int i = 0; !spin_tid && i < 5000; i++)
+	Sleep (1);
+      Sleep (300);
+
+      int r;
+      if (do_kill)
+	{
+	  r = kill_p (getpid_p (), SIGALRM_NUM);
+	  fprintf (stderr, "loader: kill returned %d errno %d\n", r,
+		   *errno_p ());
+	}
+      else
+	{
+	  r = pt_kill (thread, SIGALRM_NUM);
+	  fprintf (stderr, "loader: pthread_kill returned %d errno %d\n", r,
+		   *errno_p ());
+	}
+      fflush (stderr);
     }
 
   /* Wait for the thread to publish its handle.  */
@@ -186,7 +302,8 @@ child (const char *dll)
 
   if (!FreeLibrary (h))
     {
-      fprintf (stderr, "FreeLibrary failed: %lu\n", GetLastError ());
+      fprintf (stderr, "FreeLibrary failed: %lu\n",
+	       (unsigned long) GetLastError ());
       return 3;
     }
 
@@ -218,18 +335,16 @@ child (const char *dll)
   exit (0);
 }
 
-static int
-parent (const char *dll)
+/* Run the child in the given mode.  Return its exit code, or -1 on timeout
+   and -2 if it could not be started.  */
+static long
+run_child (const char *exe, const char *mode, const char *dll)
 {
-  char exe[MAX_PATH];
-  char cmd[2 * MAX_PATH + 32];
+  char cmd[2 * MAX_PATH + 64];
 
-  if (!GetModuleFileNameA (NULL, exe, sizeof exe))
-    {
-      fprintf (stderr, "GetModuleFileName failed: %lu\n", GetLastError ());
-      return 1;
-    }
-  snprintf (cmd, sizeof cmd, "\"%s\" child \"%s\"", exe, dll);
+  fprintf (stderr, "=== mode %s ===\n", mode);
+  fflush (stderr);
+  snprintf (cmd, sizeof cmd, "\"%s\" child %s \"%s\"", exe, mode, dll);
 
   STARTUPINFOA si;
   PROCESS_INFORMATION pi;
@@ -237,15 +352,19 @@ parent (const char *dll)
   si.cb = sizeof si;
   if (!CreateProcessA (exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
     {
-      fprintf (stderr, "CreateProcess failed: %lu\n", GetLastError ());
-      return 1;
+      fprintf (stderr, "CreateProcess failed: %lu\n",
+	       (unsigned long) GetLastError ());
+      return -2;
     }
 
-  if (WaitForSingleObject (pi.hProcess, 50000) != WAIT_OBJECT_0)
+  if (WaitForSingleObject (pi.hProcess, 18000) != WAIT_OBJECT_0)
     {
-      fprintf (stderr, "child did not finish within 50 seconds\n");
       TerminateProcess (pi.hProcess, 1);
-      return 1;
+      fprintf (stderr, "=== mode %s: timeout ===\n", mode);
+      fflush (stderr);
+      CloseHandle (pi.hProcess);
+      CloseHandle (pi.hThread);
+      return -1;
     }
 
   DWORD ec = 1;
@@ -253,21 +372,44 @@ parent (const char *dll)
   CloseHandle (pi.hProcess);
   CloseHandle (pi.hThread);
 
-  if (ec == 0)
-    return 0;
-  if (ec == SKIP)
+  fprintf (stderr, "=== mode %s: exit 0x%lx ===\n", mode, (unsigned long) ec);
+  fflush (stderr);
+  return (long) ec;
+}
+
+static int
+parent (const char *dll)
+{
+  char exe[MAX_PATH];
+  static const char *const modes[] = { "alarm", "kill", "pthread_kill" };
+
+  if (!GetModuleFileNameA (NULL, exe, sizeof exe))
     {
-      fprintf (stderr, "SKIP: precondition not reached (see child message)\n");
-      return SKIP;
+      fprintf (stderr, "GetModuleFileName failed: %lu\n",
+	       (unsigned long) GetLastError ());
+      return 1;
     }
-  fprintf (stderr, "FAIL: child exit code 0x%lx\n", (unsigned long) ec);
-  return 1;
+
+  bool fail = false;
+  bool skip = false;
+  for (unsigned i = 0; i < sizeof modes / sizeof modes[0]; i++)
+    {
+      long ec = run_child (exe, modes[i], dll);
+      if (ec == SKIP)
+	skip = true;
+      else if (ec != 0)
+	fail = true;
+    }
+
+  if (fail)
+    return 1;
+  return skip ? SKIP : 0;
 }
 
 int
 main (int argc, char **argv)
 {
-  if (argc >= 3 && strcmp (argv[1], "child") == 0)
-    return child (argv[2]);
+  if (argc >= 4 && strcmp (argv[1], "child") == 0)
+    return child (argv[2], argv[3]);
   return parent (argc >= 2 ? argv[1] : "msys-2.0.dll");
 }
