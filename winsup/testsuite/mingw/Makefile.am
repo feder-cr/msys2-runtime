@@ -16,7 +16,7 @@ override CC = @MINGW_CC@
 override CXX = @MINGW_CXX@
 AM_CPPFLAGS =
 
-noinst_PROGRAMS = cygrun cygload singlestep-unload
+noinst_PROGRAMS = cygrun cygload singlestep-unload unload-continue
 
 cygrun_SOURCES = \
 	../cygrun.c
@@ -28,3 +28,7 @@ cygload_LDFLAGS=-static -Wl,-e,cygloadCRTStartup
 singlestep_unload_SOURCES = \
 	../winsup.api/singlestep-unload.cc
 singlestep_unload_LDFLAGS = -static -Wl,-e,singlestep_unload_CRTStartup
+
+unload_continue_SOURCES = \
+	../winsup.api/unload-continue.cc
+unload_continue_LDFLAGS = -static -Wl,-e,unload_continue_CRTStartup
