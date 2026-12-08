@@ -11,7 +11,8 @@ export PATH="$runtime_root:${PATH}"
 if [ "$1" = "./mingw/cygload" ]
 then
     $cygrun "$exe -v -cygwin ./testinst/usr/bin/msys-2.0.dll"
-elif [ "$1" = "./mingw/singlestep-unload" ]
+elif [ "$1" = "./mingw/singlestep-unload" ] ||
+     [ "$1" = "./mingw/unload-continue" ]
 then
     $cygrun "$exe ./testinst/usr/bin/msys-2.0.dll"
 else
