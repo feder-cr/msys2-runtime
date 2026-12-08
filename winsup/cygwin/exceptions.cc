@@ -974,7 +974,7 @@ singlestep_handler (EXCEPTION_POINTERS *ep)
 
   /* TEST HOOK: arrive late, after interrupt_now() has timed out.  */
   if (me.suspend_on_exception && singlestep_test_hook (SS_TEST_INFLIGHT))
-    Sleep (50);
+    Sleep (200);
 
   /* suspend_on_exception is set while interrupt_now() waits for the step;
      if it has stopped waiting, the step is consumed here all the same. */
