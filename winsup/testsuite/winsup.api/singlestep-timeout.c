@@ -24,7 +24,8 @@ scenario (int fd)
   HANDLE h;
   CONTEXT ctx;
   DWORD prev;
-  int tf, ok = 1;
+  int tf = 0, resumes = 2, ok = 1;
+  char why[160] = "";
 
   if (!ss_start_target (&t))
     ss_report (fd, 0, "cannot start the target thread\n");
@@ -34,35 +35,64 @@ scenario (int fd)
 
   pthread_kill (t, SIGUSR1);
 
+  /* The hook fired and interrupt_now() timed out.  That is the only attempt
+     to step the target: setup_handler()'s retries find the target still
+     suspended by the hook and just leave the signal pending, so nothing
+     touches the target's context after the timeout was reported (the DLL
+     reports it after it has done its own cleanup).  Let the signal thread
+     finish its Resume/Suspend pairs on the target before looking.  */
   ss_wait_for_timeout (fd);
+  Sleep (50);
 
   /* Take our own suspension, to look at a target that stays put.  The hook's
-     one is still on it.  */
+     one is still on it, and the signal thread may hold a transient one while
+     it retries, so only "not 0" is meaningful.  */
   prev = SuspendThread (h);
-  if (prev == 0 || prev == (DWORD) -1)
-    ss_report (fd, 0, "the target was not left suspended (%u)\n",
-	       (unsigned) prev);
-  ctx.ContextFlags = CONTEXT_CONTROL;
-  if (!GetThreadContext (h, &ctx))
-    ss_report (fd, 0, "GetThreadContext failed: %u\n",
+  if (prev == (DWORD) -1)
+    ss_report (fd, 0, "SuspendThread failed: %u\n",
 	       (unsigned) GetLastError ());
-  tf = (ctx.EFlags & TRAP_FLAG) != 0;
-  fprintf (stderr, "target EFlags 0x%x, TF %s\n", (unsigned) ctx.EFlags,
-	   tf ? "set" : "clear");
-  if (tf)
+  if (prev == 0)
     {
       ok = 0;
-      ctx.EFlags &= ~TRAP_FLAG; /* so that it does not die when resumed */
-      SetThreadContext (h, &ctx);
+      resumes = 1; /* only ours to give back */
+      snprintf (why, sizeof why, "the target was not left suspended\n");
     }
-  ResumeThread (h); /* ours */
-  ResumeThread (h); /* the hook's */
+  ctx.ContextFlags = CONTEXT_CONTROL;
+  if (!GetThreadContext (h, &ctx))
+    {
+      /* Cannot look, and cannot clear TF if it is set: give back what we
+	 can and let the signal below decide whether the target survives.  */
+      ok = 0;
+      snprintf (why, sizeof why, "GetThreadContext failed: %u\n",
+		(unsigned) GetLastError ());
+    }
+  else
+    {
+      tf = (ctx.EFlags & TRAP_FLAG) != 0;
+      fprintf (stderr, "target EFlags 0x%x, TF %s\n", (unsigned) ctx.EFlags,
+	       tf ? "set" : "clear");
+      if (tf)
+	{
+	  ok = 0;
+	  snprintf (why, sizeof why,
+		    "TF is still set in the target after the timeout\n");
+	  /* So that it does not die when resumed.  */
+	  ctx.EFlags &= ~TRAP_FLAG;
+	  if (!SetThreadContext (h, &ctx))
+	    ss_report (fd, 0, "TF is set in the target, and clearing it failed:"
+		       " %u\n", (unsigned) GetLastError ());
+	}
+    }
+  /* Balance the suspensions: ours and the hook's.  */
+  while (resumes-- > 0)
+    ResumeThread (h);
+  CloseHandle (h);
 
   if (!ss_wait_flag (&ss_signaled))
-    ss_report (fd, 0, "the signal was not delivered\n");
+    ss_report (fd, 0, "%sthe signal was not delivered\n", why);
   pthread_join (t, NULL);
   if (!ok)
-    ss_report (fd, 0, "TF is still set in the target after the timeout\n");
+    ss_report (fd, 0, "%s", why);
   ss_report (fd, 1, "TF is not left set in the target, signal delivered\n");
 }
 

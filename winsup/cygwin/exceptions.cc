@@ -951,7 +951,7 @@ singlestep_handler (EXCEPTION_POINTERS *ep)
 {
   /* TEST HOOK: arrive late, after interrupt_now() has timed out.  */
   if (_my_tls.suspend_on_exception && singlestep_test_hook (SS_TEST_INFLIGHT))
-    Sleep (50);
+    Sleep (200);
   if (_my_tls.suspend_on_exception)
     {
       _my_tls.in_singlestep_handler = true;
