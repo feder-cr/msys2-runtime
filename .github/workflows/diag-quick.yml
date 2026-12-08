@@ -21,7 +21,7 @@ jobs:
         with:
           msystem: MSYS
           update: true
-          install: msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel busybox cygutils
+          install: msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel busybox cygutils binutils
 
       - name: Build
         shell: msys2 {0}
@@ -56,12 +56,117 @@ jobs:
           cd "$WINSUP/testsuite"
           make check AM_COLOR_TESTS=no TESTS="mingw/singlestep-unload"
 
+      - name: Repeat unload-continue
+        if: always()
+        shell: msys2 {0}
+        run: |
+          set +e +o pipefail
+          export PATH=/usr/bin:$WINDIR/system32
+          export MSYS=winsymlinks:native
+          cd x86_64-pc-cygwin/winsup/testsuite
+          if [ ! -f mingw/unload-continue.exe ]; then
+            make -C mingw
+          fi
+          export runtime_root=$PWD/testinst/usr/bin
+          export PATH="$runtime_root:$PATH"
+          cmd="./mingw/unload-continue ./testinst/usr/bin/msys-2.0.dll"
+          {
+            echo "===== 20 sequential runs ====="
+            for n in $(seq 1 20); do
+              out=$(./mingw/cygrun "$cmd" 2>&1)
+              e=$?
+              echo "seq run $n: exit $e"
+              printf '%s\n' "$out"
+            done
+            echo "===== 5 parallel runs ====="
+            pids=""
+            for n in 1 2 3 4 5; do
+              ./mingw/cygrun "$cmd" > "par_$n.txt" 2>&1 &
+              pids="$pids $!"
+            done
+            n=0
+            for pid in $pids; do
+              n=$((n + 1))
+              wait "$pid"
+              echo "$?" > "par_$n.exit"
+            done
+            for n in 1 2 3 4 5; do
+              echo "--- par run $n: exit $(cat "par_$n.exit") ---"
+              cat "par_$n.txt"
+            done
+          } 2>&1 | tee unload-continue-repeat.txt
+          true
+
+      - name: Symbolize the stacks
+        if: always()
+        shell: msys2 {0}
+        run: |
+          set +e +o pipefail
+          export PATH=/usr/bin:$WINDIR/system32
+          cd x86_64-pc-cygwin/winsup/testsuite
+          CYGDLL=../cygwin/new-msys-2.0.dll
+          TESTDLL=testinst/usr/bin/msys-2.0.dll
+          EXE=mingw/singlestep-unload.exe
+          LOG=mingw/singlestep-unload.log
+          : > sym-map.tsv
+
+          # $1 = binary with debug info, $2 = ERE of the frame token
+          sym_tokens() {
+            local bin=$1 re=$2 hex base tok off va out fn loc
+            hex=$(objdump -p "$bin" | grep ImageBase | awk '{print $2}' | head -n 1)
+            echo "== $bin: ImageBase=0x$hex =="
+            if [ -z "$hex" ]; then
+              echo "(no ImageBase for $bin)"
+              return
+            fi
+            base=$((16#$hex))
+            for tok in $(grep -o -E "$re" "$LOG" | sort -u); do
+              off=$((16#${tok##*+0x}))
+              va=$(printf '0x%x' $((base + off)))
+              out=$(addr2line -f -C -e "$bin" "$va" 2>&1)
+              fn=$(printf '%s\n' "$out" | sed -n 1p)
+              loc=$(printf '%s\n' "$out" | sed -n 2p)
+              echo "$tok -> $fn $loc"
+              printf '%s\t%s\n' "$tok" "$fn" >> sym-map.tsv
+            done
+          }
+
+          {
+            echo "== runtime DLLs =="
+            ls -l "$CYGDLL" "$TESTDLL"
+            sha256sum "$CYGDLL" "$TESTDLL"
+            if [ -f "$LOG" ]; then
+              sym_tokens "$CYGDLL" 'msys-2\.0\.dll\+0x[0-9a-f]+'
+              sym_tokens "$EXE" 'singlestep-unload\.exe\+0x[0-9a-f]+'
+            else
+              echo "(missing: $LOG)"
+            fi
+          } 2>&1 | tee symbolized.txt
+
+          if [ -f "$LOG" ] && [ -s sym-map.tsv ]; then
+            awk -F'\t' 'NR == FNR { m[$1] = $2; next }
+              {
+                s = $0; extra = ""
+                while (match(s, /[A-Za-z0-9_.-]+\.(dll|exe)\+0x[0-9a-f]+/)) {
+                  tok = substr(s, RSTART, RLENGTH)
+                  if (tok in m) extra = extra " = " m[tok]
+                  s = substr(s, RSTART + RLENGTH)
+                }
+                print $0 extra
+              }' sym-map.tsv "$LOG" > singlestep-unload.sym.log
+          elif [ -f "$LOG" ]; then
+            cp "$LOG" singlestep-unload.sym.log
+          else
+            echo "(no log to annotate)" > singlestep-unload.sym.log
+          fi
+          true
+
       - name: Print the test logs
         if: always()
         shell: msys2 {0}
         run: |
           cd x86_64-pc-cygwin/winsup/testsuite
-          for f in mingw/singlestep-unload.log test-suite.log; do
+          for f in mingw/singlestep-unload.log test-suite.log unload-continue-repeat.txt symbolized.txt singlestep-unload.sym.log; do
             echo "===== $f ====="
             cat "$f" || echo "(missing: $f)"
           done
@@ -75,3 +180,6 @@ jobs:
             x86_64-pc-cygwin/winsup/testsuite/mingw/singlestep-unload.log
             x86_64-pc-cygwin/winsup/testsuite/mingw/singlestep-unload.trs
             x86_64-pc-cygwin/winsup/testsuite/test-suite.log
+            x86_64-pc-cygwin/winsup/testsuite/unload-continue-repeat.txt
+            x86_64-pc-cygwin/winsup/testsuite/symbolized.txt
+            x86_64-pc-cygwin/winsup/testsuite/singlestep-unload.sym.log

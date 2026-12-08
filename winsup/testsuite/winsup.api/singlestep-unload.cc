@@ -39,6 +39,7 @@
    signal machinery of the DLL to stderr after its spin loop. */
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -167,6 +168,191 @@ spin_thread (void *)
   return NULL;
 }
 
+/* Stack-dump watchdog.  It is a plain Win32 thread, so the DLL never
+   initializes it, and it never calls into the DLL.  Some seconds after the
+   pthread has started, it suspends every other thread of the process, walks
+   its stack with the unwind data of the images and prints the frames as
+   module+offset.  While a thread is suspended, only static arrays,
+   RtlLookupFunctionEntry, RtlVirtualUnwind and VirtualQuery are used, so that
+   no lock held by the suspended thread can block the walk.  */
+#define DUMP_MAX_THREADS 64
+#define DUMP_MAX_FRAMES 24
+
+typedef HRESULT (WINAPI *get_thread_description_fn) (HANDLE, PWSTR *);
+
+static DWORD loader_tid;
+static DWORD dump_tids[DUMP_MAX_THREADS];
+static unsigned dump_nthreads;
+static DWORD64 dump_frames[DUMP_MAX_THREADS][DUMP_MAX_FRAMES];
+static unsigned dump_nframes[DUMP_MAX_THREADS];
+
+/* Return true if the 8 bytes at ADDR are committed and readable.  */
+static bool
+readable_qword (DWORD64 addr)
+{
+  MEMORY_BASIC_INFORMATION mbi;
+
+  if (VirtualQuery (reinterpret_cast<LPCVOID> (addr), &mbi, sizeof mbi)
+      != sizeof mbi)
+    return false;
+  if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+    return false;
+  if (!(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+		       | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE
+		       | PAGE_EXECUTE_WRITECOPY)))
+    return false;
+  return addr + 8 <= reinterpret_cast<DWORD64> (mbi.BaseAddress)
+		     + mbi.RegionSize;
+}
+
+/* Walk the stack of the suspended thread described by CTX into FRAMES.
+   Return the number of frames.  */
+static unsigned
+walk_stack (CONTEXT *ctx, DWORD64 *frames)
+{
+  unsigned n = 0;
+
+  while (n < DUMP_MAX_FRAMES && ctx->Rip != 0)
+    {
+      frames[n++] = ctx->Rip;
+      if (!readable_qword (ctx->Rsp))
+	break;
+
+      DWORD64 old_rsp = ctx->Rsp;
+      DWORD64 imagebase = 0;
+      PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry (ctx->Rip, &imagebase,
+						     NULL);
+      if (fn)
+	{
+	  PVOID handlerdata = NULL;
+	  DWORD64 establisher = 0;
+	  RtlVirtualUnwind (UNW_FLAG_NHANDLER, imagebase, ctx->Rip, fn, ctx,
+			    &handlerdata, &establisher, NULL);
+	}
+      else
+	{
+	  ctx->Rip = *reinterpret_cast<DWORD64 *> (ctx->Rsp);
+	  ctx->Rsp += 8;
+	}
+      if (ctx->Rsp <= old_rsp && ctx->Rip != 0)
+	{
+	  /* No progress: stop after recording this frame.  */
+	  if (n < DUMP_MAX_FRAMES)
+	    frames[n++] = ctx->Rip;
+	  break;
+	}
+    }
+  return n;
+}
+
+static DWORD WINAPI
+watchdog_thread (void *)
+{
+  DWORD self_tid = GetCurrentThreadId ();
+
+  /* Wait for the pthread to start, then give the hang time to develop.  */
+  for (int i = 0; !spin_tid && i < 10000; i++)
+    Sleep (1);
+  Sleep (4000);
+
+  /* Collect the thread ids first, before anything is suspended.  */
+  HANDLE snap = CreateToolhelp32Snapshot (TH32CS_SNAPTHREAD, 0);
+  if (snap != INVALID_HANDLE_VALUE)
+    {
+      THREADENTRY32 te;
+      DWORD pid = GetCurrentProcessId ();
+
+      memset (&te, 0, sizeof te);
+      te.dwSize = sizeof te;
+      if (Thread32First (snap, &te))
+	do
+	  {
+	    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self_tid
+		&& dump_nthreads < DUMP_MAX_THREADS)
+	      dump_tids[dump_nthreads++] = te.th32ThreadID;
+	    te.dwSize = sizeof te;
+	  }
+	while (Thread32Next (snap, &te));
+      CloseHandle (snap);
+    }
+
+  /* Suspend each thread in turn and record its stack.  */
+  for (unsigned t = 0; t < dump_nthreads; t++)
+    {
+      HANDLE th = OpenThread (THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
+			      | THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+			      dump_tids[t]);
+      if (!th)
+	continue;
+      if (SuspendThread (th) != (DWORD) -1)
+	{
+	  CONTEXT ctx;
+	  memset (&ctx, 0, sizeof ctx);
+	  ctx.ContextFlags = CONTEXT_FULL;
+	  if (GetThreadContext (th, &ctx))
+	    dump_nframes[t] = walk_stack (&ctx, dump_frames[t]);
+	  ResumeThread (th);
+	}
+      CloseHandle (th);
+    }
+
+  /* Everything is running again: print.  */
+  get_thread_description_fn get_desc = reinterpret_cast<get_thread_description_fn>
+    (reinterpret_cast<void *>
+     (GetProcAddress (GetModuleHandleW (L"kernel32.dll"),
+		      "GetThreadDescription")));
+  for (unsigned t = 0; t < dump_nthreads; t++)
+    {
+      PWSTR desc = NULL;
+      if (get_desc)
+	{
+	  HANDLE th = OpenThread (THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+				  dump_tids[t]);
+	  if (th)
+	    {
+	      if (FAILED (get_desc (th, &desc)))
+		desc = NULL;
+	      CloseHandle (th);
+	    }
+	}
+      fprintf (stderr, "--- thread %lu name \"%ls\"%s%s\n",
+	       (unsigned long) dump_tids[t], desc ? desc : L"",
+	       dump_tids[t] == loader_tid ? " [loader]" : "",
+	       spin_tid && dump_tids[t] == spin_tid ? " [spin]" : "");
+      if (desc)
+	LocalFree (desc);
+
+      for (unsigned f = 0; f < dump_nframes[t]; f++)
+	{
+	  DWORD64 rip = dump_frames[t][f];
+	  HMODULE hm = NULL;
+	  WCHAR path[MAX_PATH];
+
+	  if (GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+				  | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				  reinterpret_cast<LPCWSTR> (rip), &hm)
+	      && hm && GetModuleFileNameW (hm, path, MAX_PATH))
+	    {
+	      const WCHAR *base = path;
+	      for (const WCHAR *p = path; *p; p++)
+		if (*p == L'\\' || *p == L'/')
+		  base = p + 1;
+	      fprintf (stderr, "  frame %02u %ls+0x%llx\n", f, base,
+		       (unsigned long long) (rip - reinterpret_cast<DWORD64> (hm)));
+	    }
+	  else
+	    fprintf (stderr, "  frame %02u ?+0x%llx\n", f,
+		     (unsigned long long) rip);
+	}
+      fflush (stderr);
+    }
+  fprintf (stderr, "--- end of dump\n");
+  fflush (stderr);
+
+  Sleep (INFINITE);
+  return 0;
+}
+
 static int
 child (const char *mode, const char *dll)
 {
@@ -184,6 +370,11 @@ child (const char *mode, const char *dll)
       fprintf (stderr, "unknown mode %s\n", mode);
       return 2;
     }
+
+  loader_tid = GetCurrentThreadId ();
+  if (!CreateThread (NULL, 0, watchdog_thread, NULL, 0, NULL))
+    fprintf (stderr, "warning: cannot start the watchdog: %lu\n",
+	     (unsigned long) GetLastError ());
 
   HMODULE h = LoadLibraryA (dll);
   if (!h)
