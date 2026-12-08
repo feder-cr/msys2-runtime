@@ -25,6 +25,10 @@
 		     save for errors.
      -testinterrupts Pauses the program for 30 seconds so you can demonstrate
 		     that it handles ^C properly.
+     -unload         Load the DLL, take a signal in the main thread, unload
+		     the DLL and then raise a C++ exception.  Run
+		     automatically in a child process at the end of the
+		     default run, so a crash is reported as a failure.
      -cygwin         Name of DLL to load.  Defaults to "msys-2.0.dll". */
 
 #include "cygload.h"
@@ -47,8 +51,11 @@ DWORD cygwin::padding::_mainTID = 0;
 #undef SIGINT
 #undef SIGTERM
 
+#undef SIGALRM
+
 static const int SIGHUP = 1;
 static const int SIGINT = 2;
+static const int SIGALRM = 14;
 static const int SIGTERM = 15;  // Cygwin won't deliver this one to us;
                                 // expect unadorned "kill" to just kill
                                 // your process.
@@ -219,6 +226,7 @@ cygwin::connector::~connector ()
     if (err)
       cerr << error (this, "raise", "SIGUSR2").what () << endl;
     // ...and get the thread to join.
+    WaitForSingleObject (_signal_thread, 5000);
     if (!CloseHandle (_signal_thread))
       throw windows_error ("CloseHandle", "signal_thread");
 
@@ -479,6 +487,147 @@ catch_signal (int)
   caught = true;
 }
 
+static volatile int alarmed = false;
+
+static void
+catch_alarm (int)
+{
+  alarmed = true;
+}
+
+struct alarm_sender
+{
+  int (*cyg_kill) (int, int);
+  int (*cyg_getpid) ();
+};
+
+static DWORD WINAPI
+send_alarm (void *param)
+{
+  alarm_sender *s = reinterpret_cast < alarm_sender * > (param);
+
+  Sleep (100);
+  s->cyg_kill (s->cyg_getpid (), SIGALRM);
+  return 0;
+}
+
+// Take a signal in the main thread while it runs plain user code, unload the
+// DLL, then raise a C++ exception.  Whatever the DLL registered to interrupt
+// the main thread must be gone by then.
+static int
+unload_test (const char *dll)
+{
+  typedef void (*alarm_handler) (int);
+
+  {
+    cygwin::connector cygwin (dll);
+    alarm_handler (*cygsignal) (int, alarm_handler);
+    alarm_sender sender;
+
+    cygwin.get_symbol ("signal", cygsignal);
+    cygwin.get_symbol ("kill", sender.cyg_kill);
+    cygwin.get_symbol ("getpid", sender.cyg_getpid);
+
+    cygsignal (SIGALRM, catch_alarm);
+
+    DWORD tid;
+    HANDLE thread = CreateThread (NULL, 0, &send_alarm, &sender, 0, &tid);
+    if (thread == NULL)
+      throw windows_error ("CreateThread", "send_alarm");
+
+    // Spin in user code, without calling anything that waits, so that
+    // the DLL interrupts this thread to deliver the signal.
+    DWORD start = GetTickCount ();
+    while (!alarmed && GetTickCount () - start < 10000)
+      ;
+
+    WaitForSingleObject (thread, 5000);
+    CloseHandle (thread);
+
+    if (!alarmed)
+      {
+        cerr << "Never received SIGALRM." << endl;
+        return 7;
+      }
+    *out << "SIGALRM received." << endl;
+  }
+
+  // ~connector has called FreeLibrary.
+  string base = dll;
+  size_t slash = base.find_last_of ("/\\");
+  if (slash != string::npos)
+    base = base.substr (slash + 1);
+  if (GetModuleHandleA (base.c_str ()) != NULL)
+    {
+      cerr << "DLL still loaded after FreeLibrary." << endl;
+      return 8;
+    }
+
+  // The throw is dispatched through RaiseException, which calls every
+  // registered vectored exception handler first.
+  try
+  {
+    throw std::runtime_error ("probe");
+  }
+  catch (std::exception &)
+  {
+  }
+
+  *out << "Exception handled after FreeLibrary." << endl;
+  return 0;
+}
+
+// Run unload_test in a child process, since a crash exit code would be
+// mistaken for success by cygrun.
+static int
+run_unload_child (const char *dll, bool verbose)
+{
+  char self[MAX_PATH];
+
+  if (!GetModuleFileNameA (NULL, self, sizeof (self)))
+    {
+      cerr << windows_error ("GetModuleFileNameA").what () << endl;
+      return 6;
+    }
+
+  string cmd = string ("\"") + self + "\" -unload "
+               + (verbose ? "-v " : "") + "-cygwin \"" + dll + "\"";
+  std::vector< char > cmdline (cmd.begin (), cmd.end ());
+  cmdline.push_back ('\0');
+
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  memset (&si, 0, sizeof (si));
+  si.cb = sizeof (si);
+
+  if (!CreateProcessA (self, &cmdline[0], NULL, NULL, TRUE, 0, NULL, NULL,
+                       &si, &pi))
+    {
+      cerr << windows_error ("CreateProcessA", self).what () << endl;
+      return 6;
+    }
+  CloseHandle (pi.hThread);
+
+  DWORD ec = 1;
+  if (WaitForSingleObject (pi.hProcess, 60000) != WAIT_OBJECT_0)
+    {
+      TerminateProcess (pi.hProcess, 1);
+      CloseHandle (pi.hProcess);
+      cerr << "Unload check timed out." << endl;
+      return 6;
+    }
+  GetExitCodeProcess (pi.hProcess, &ec);
+  CloseHandle (pi.hProcess);
+
+  if (ec != 0)
+    {
+      cerr << "Unload check failed with exit code 0x" << std::hex << ec
+           << std::dec << "." << endl;
+      return 6;
+    }
+  return 0;
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -489,7 +638,7 @@ main (int argc, char *argv[])
   //cygwin::padding padding;
 
   std::ostringstream output;
-  bool verbose = false, testinterrupts = false;
+  bool verbose = false, testinterrupts = false, unload = false;
   const char *dll = "msys-2.0.dll";
 
   out = &output;
@@ -505,6 +654,8 @@ main (int argc, char *argv[])
         }
       else if (arg == "-testinterrupts")
         testinterrupts = true;
+      else if (arg == "-unload")
+        unload = true;
       else if (arg == "-cygwin")
         {
           if (i+1 >= argc)
@@ -516,6 +667,18 @@ main (int argc, char *argv[])
         }
     }
 
+  if (unload)
+    {
+      try
+      {
+        return unload_test (dll);
+      }
+      catch (std::exception &x)
+      {
+        cerr << x.what () << endl;
+        return 2;
+      }
+    }
 
   try
   {
@@ -627,11 +790,11 @@ main (int argc, char *argv[])
     return 2;
   }
 
-  if (caught)
-    return 0;
-  else
+  if (!caught)
     {
       cerr << "Never received SIGUSR1." << endl;
       return 1;
     }
+
+  return run_unload_child (dll, verbose);
 }
