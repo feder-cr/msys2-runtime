@@ -918,20 +918,69 @@ sig_handle_tty_stop (int sig, siginfo_t *, void *)
 } /* end extern "C" */
 
 #ifdef __x86_64__
+/* Number of threads with singlestep_armed set.  The handler runs for every
+   exception of every thread, but it only looks at the thread's TLS while some
+   step is armed, and then only if that thread's TLS is initialized: _my_tls
+   is arbitrary memory for threads Cygwin did not set up. */
+static volatile LONG NO_COPY singlestep_pending;
+
+/* Idempotent, also against the handler running concurrently. */
+static void
+singlestep_disarm (_cygtls& tls)
+{
+  if (__atomic_exchange_n (&tls.singlestep_armed, false, __ATOMIC_SEQ_CST))
+    InterlockedDecrement (&singlestep_pending);
+}
+
 static LONG CALLBACK
 singlestep_handler (EXCEPTION_POINTERS *ep)
 {
-  if (_my_tls.suspend_on_exception)
+  if (!singlestep_pending)
+    return EXCEPTION_CONTINUE_SEARCH;
+
+  _cygtls& me = _my_tls;
+  if (!me.isinitialized ())
+    return EXCEPTION_CONTINUE_SEARCH;
+  if (!me.singlestep_armed)
+    return EXCEPTION_CONTINUE_SEARCH;
+
+  /* suspend_on_exception is set while interrupt_now() waits for the step;
+     if it has stopped waiting, the step is consumed here all the same. */
+  bool susp = me.suspend_on_exception;
+  bool ours = me.singlestep_tf_ours;
+  singlestep_disarm (me);
+  if (susp)
     {
-      _my_tls.in_singlestep_handler = true;
-      RtlWakeAddressSingle ((void *) &_my_tls.in_singlestep_handler);
-      while (_my_tls.suspend_on_exception)
+      me.in_singlestep_handler = true;
+      RtlWakeAddressSingle ((void *) &me.in_singlestep_handler);
+      while (me.suspend_on_exception)
 	; /* Don't call yield() to prevent the thread
 	     from being suspended in the kernel. */
-      if (ep->ExceptionRecord->ExceptionCode == (DWORD) STATUS_SINGLE_STEP)
-	return EXCEPTION_CONTINUE_EXECUTION;
     }
+  /* The step is over, whatever raised this exception.  If we set TF, don't
+     let it in the context we return to cause another step; if a debugger
+     set it, leave it alone and behave as before. */
+  if (ours)
+    ep->ContextRecord->EFlags &= ~0x100;
+  if (ep->ExceptionRecord->ExceptionCode == (DWORD) STATUS_SINGLE_STEP
+      && (ours || susp))
+    return EXCEPTION_CONTINUE_EXECUTION;
   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* Registered once, never removed: a step still in flight when
+   interrupt_now() gives up must find the handler in place.  Only called from
+   interrupt_now(), in the signal thread, under the target's tls lock, so no
+   locking is needed.  NO_COPY, as a forked child does not inherit the
+   registration. */
+static PVOID NO_COPY singlestep_veh;
+
+static bool
+register_singlestep_handler ()
+{
+  if (!singlestep_veh)
+    singlestep_veh = AddVectoredExceptionHandler (0, singlestep_handler);
+  return singlestep_veh != NULL;
 }
 #endif
 
@@ -944,7 +993,7 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
   /* Delay the interrupt if we are
      1) somehow inside the DLL
      2) in a Windows DLL.  */
-  if (incyg || inside_kernel (cx))
+  if (incyg || singlestep_armed || inside_kernel (cx))
     interrupted = false;
   else
     {
@@ -961,9 +1010,17 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 	 and the thread can resume execution without unexpected crashes. */
       if (!inside_kernel (cx, true))
 	{
-	  HANDLE h_veh = AddVectoredExceptionHandler (0, singlestep_handler);
+	  if (!register_singlestep_handler ())
+	    return false; /* Not interrupted */
+	  /* TF may belong to a debugger (ssp does this): clear only our own. */
+	  bool tf_ours = !(cx->EFlags & 0x100);
+	  DWORD64 rip0 = cx->_CX_instPtr;
 	  cx->EFlags |= 0x100; /* Set TF (setup single step execution) */
-	  SetThreadContext (*this, cx);
+	  if (!SetThreadContext (*this, cx))
+	    return false; /* Not interrupted */
+	  singlestep_tf_ours = tf_ours;
+	  singlestep_armed = true;
+	  InterlockedIncrement (&singlestep_pending);
 	  suspend_on_exception = true;
 	  in_singlestep_handler = false;
 	  bool bool_false = false;
@@ -979,10 +1036,36 @@ _cygtls::interrupt_now (CONTEXT *cx, siginfo_t& si, void *handler,
 		break;
 	    }
 	  SuspendThread (*this);
-	  GetThreadContext (*this, cx);
-	  RemoveVectoredExceptionHandler (h_veh);
+	  bool got_context = GetThreadContext (*this, cx);
 	  suspend_on_exception = false;
 	  if (!NT_SUCCESS (status) || status == STATUS_TIMEOUT)
+	    {
+	      /* A step TF of a debugger is not ours to wait for: the debugger
+		 normally consumes it before we see it. */
+	      if (!tf_ours)
+		{
+		  singlestep_disarm (*this);
+		  return false; /* Not interrupted */
+		}
+	      /* The state is unknown without a context: leave the step armed,
+		 singlestep_handler consumes it when the thread is resumed. */
+	      if (!got_context)
+		return false; /* Not interrupted */
+	      /* A thread suspended in user mode after the trap is in the ntdll
+		 dispatcher, not on the stepped instruction.  So with TF still
+		 set and Rip unchanged the step has not started: take it back.
+		 Otherwise it is in flight (or the handler was late and has
+		 disarmed already): leave it to singlestep_handler. */
+	      if (!in_singlestep_handler && cx->_CX_instPtr == rip0
+		  && (cx->EFlags & 0x100))
+		{
+		  cx->EFlags &= ~0x100;
+		  if (SetThreadContext (*this, cx))
+		    singlestep_disarm (*this);
+		}
+	      return false; /* Not interrupted */
+	    }
+	  if (!got_context)
 	    return false; /* Not interrupted */
 	}
 #endif
