@@ -50,6 +50,7 @@ check_PROGRAMS = \
 	winsup.api/sigchld \
 	winsup.api/signal-into-win32-api \
 	winsup.api/singlestep-inflight \
+	winsup.api/singlestep-other-handler \
 	winsup.api/singlestep-timeout \
 	winsup.api/systemcall \
 	winsup.api/user_malloc \
