@@ -16,7 +16,7 @@ elif [ "$1" = "./mingw/singlestep-unload" ]
 then
     windows_runtime_root=$(cygpath -m $runtime_root)
     $mingwtestdir/cygrun "$exe -cygwin $windows_runtime_root/cygwin1.dll"
-elif [ "$1" = "./mingw/dynload-signal" ]
+elif [ "$1" = "./mingw/dynload-signal" ] || [ "$1" = "./mingw/unload-continue" ]
 then
     windows_runtime_root=$(cygpath -m $runtime_root)
     $mingwtestdir/cygrun "$exe $windows_runtime_root/cygwin1.dll"
