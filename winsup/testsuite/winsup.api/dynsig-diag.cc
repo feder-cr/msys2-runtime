@@ -27,11 +27,17 @@
    resolved only when a block is printed, which is after LoadLibrary
    returned.
 
-   Usage: dynsig-diag [path-to-msys-2.0.dll]    (default "msys-2.0.dll")
+   Two modes.  "control" (the default) leaves the loading thread alone until
+   sigpending.  "alertable" makes the loading thread call SleepEx (100, TRUE)
+   right after msys_dll_init returned, so that queued user APCs can run on it;
+   the watchdog reports the SleepEx return value in the t0+200 ms block.
+
+   Usage: dynsig-diag [path-to-msys-2.0.dll [control|alertable]]
+   (defaults "msys-2.0.dll" and "control")
 
    Exit status: 0 when the report was printed (the process is ended by the
-   watchdog), 2 when the DLL could not be loaded or initialized, 3 when
-   msys_dll_init never returned.  */
+   watchdog), 2 when the mode is unknown or the DLL could not be loaded or
+   initialized, 3 when msys_dll_init never returned.  */
 
 #ifndef __USE_MINGW_ANSI_STDIO
 #define __USE_MINGW_ANSI_STDIO 1
@@ -84,6 +90,15 @@ static volatile LONGLONG sp_start_qpc;
 static volatile LONGLONG sp_end_qpc;
 static volatile int sp_rv;
 static volatile int sp_state;
+
+/* Mode, set in main before the watchdog starts.  */
+static bool alertable_mode;
+
+/* SleepEx state (alertable mode only), written by the loading thread, read
+   by the watchdog.  sleepex_state: 0 not called, 1 inside the call,
+   2 returned.  */
+static volatile DWORD sleepex_rv;
+static volatile int sleepex_state;
 
 static const int report_ms[] = { 0, 200, 1000, 3000 };
 
@@ -291,6 +306,8 @@ watchdog (void *)
 
   watchdog_tid = GetCurrentThreadId ();
 
+  out ("mode: %s\n", alertable_mode ? "alertable" : "control");
+
   for (;;)
     {
       poll_threads ();
@@ -315,6 +332,13 @@ watchdog (void *)
 	{
 	  long ms = ms_between (t0, qpc_now ());
 	  print_block (ms, t0, true);
+	  if (alertable_mode && report_ms[next] == 200)
+	    {
+	      if (sleepex_state == 2)
+		out ("SleepEx returned %lu\n", (unsigned long) sleepex_rv);
+	      else
+		out ("SleepEx not returned yet\n");
+	    }
 	  if (report_ms[next] == 3000)
 	    {
 	      if (sp_state == 2)
@@ -345,10 +369,18 @@ int
 main (int argc, char **argv)
 {
   const char *dll = argc > 1 ? argv[1] : "msys-2.0.dll";
+  const char *mode = argc > 2 ? argv[2] : "control";
   HMODULE kernel32 = GetModuleHandleA ("kernel32.dll");
   HMODULE ntdll = GetModuleHandleA ("ntdll.dll");
 
   InitializeCriticalSection (&out_lock);
+  if (!strcmp (mode, "alertable"))
+    alertable_mode = true;
+  else if (strcmp (mode, "control"))
+    {
+      out ("unknown mode \"%s\" (control or alertable)\n", mode);
+      return 2;
+    }
   QueryPerformanceFrequency ((LARGE_INTEGER *) &qpc_freq);
   pid = GetCurrentProcessId ();
   loader_tid = GetCurrentThreadId ();
@@ -391,6 +423,13 @@ main (int argc, char **argv)
 
   t0_qpc = qpc_now ();
   SetEvent (t0_event);
+
+  if (alertable_mode)
+    {
+      sleepex_state = 1;
+      sleepex_rv = SleepEx (100, TRUE);
+      sleepex_state = 2;
+    }
 
   sleep_until (t0_qpc, 1500);
 

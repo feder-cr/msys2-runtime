@@ -60,9 +60,11 @@ jobs:
           export runtime_root=$PWD/testinst/usr/bin
           export PATH="$runtime_root:$PATH"
           : > mingw/dynsig-diag.log
-          for n in 1 2 3; do
-            echo "##### run $n #####" | tee -a mingw/dynsig-diag.log
-            ./mingw/cygrun "./mingw/dynsig-diag ./testinst/usr/bin/msys-2.0.dll" 2>&1 | tee -a mingw/dynsig-diag.log; true
+          for mode in control alertable; do
+            for n in 1 2 3; do
+              echo "##### $mode run $n #####" | tee -a mingw/dynsig-diag.log
+              ./mingw/cygrun "./mingw/dynsig-diag ./testinst/usr/bin/msys-2.0.dll $mode" 2>&1 | tee -a mingw/dynsig-diag.log; true
+            done
           done
           true
 
