@@ -1,0 +1,151 @@
+name: diag-quick
+
+on:
+  push:
+    branches: ['diag-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quick:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: setup-msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel busybox cygutils binutils
+
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          (cd winsup && ./autogen.sh)
+          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$GITHUB_SHA"
+          make -j8
+
+      - name: Install
+        shell: msys2 {0}
+        run: |
+          make DESTDIR="$(pwd)"/_dest install
+
+      - name: Build test programs
+        shell: msys2 {0}
+        run: |
+          make -C x86_64-pc-cygwin/winsup/testsuite -j8 \
+            CFLAGS="-O2 -pipe -ggdb -std=gnu99 -w" check_programs
+          make -C x86_64-pc-cygwin/winsup/testsuite/mingw dynsig-diag.exe
+
+      - name: Run dynsig-diag
+        if: always()
+        shell: msys2 {0}
+        run: |
+          set +e +o pipefail
+          export PATH=/usr/bin:$WINDIR/system32
+          export MAKEFLAGS=-j8
+          export MSYS=winsymlinks:native
+          WINSUP=$PWD/x86_64-pc-cygwin/winsup
+          mkdir -p "$WINSUP/testsuite/testinst/etc"
+          test_root=$(cygpath -m "$WINSUP/testsuite/testinst")
+          fstab=$WINSUP/testsuite/testinst/etc/fstab
+          printf '%s / auto acl,override 0 0\n' "$test_root" > "$fstab"
+          printf 'none / cygdrive acl,posix=0 0 0\n' >> "$fstab"
+          cd "$WINSUP/testsuite"
+          export runtime_root=$PWD/testinst/usr/bin
+          export PATH="$runtime_root:$PATH"
+          : > mingw/dynsig-diag.log
+          for n in 1 2 3; do
+            echo "##### run $n #####" | tee -a mingw/dynsig-diag.log
+            ./mingw/cygrun "./mingw/dynsig-diag ./testinst/usr/bin/msys-2.0.dll" 2>&1 | tee -a mingw/dynsig-diag.log; true
+          done
+          true
+
+      - name: Symbolize the stacks
+        if: always()
+        shell: msys2 {0}
+        run: |
+          set +e +o pipefail
+          export PATH=/usr/bin:$WINDIR/system32
+          cd x86_64-pc-cygwin/winsup/testsuite
+          CYGDLL=../cygwin/new-msys-2.0.dll
+          TESTDLL=testinst/usr/bin/msys-2.0.dll
+          EXE=mingw/dynsig-diag.exe
+          LOG=mingw/dynsig-diag.log
+          : > sym-map.tsv
+
+          # $1 = binary with debug info, $2 = ERE of the frame token
+          sym_tokens() {
+            local bin=$1 re=$2 hex base tok off va out fn loc
+            hex=$(objdump -p "$bin" | grep ImageBase | awk '{print $2}' | head -n 1)
+            echo "== $bin: ImageBase=0x$hex =="
+            if [ -z "$hex" ]; then
+              echo "(no ImageBase for $bin)"
+              return
+            fi
+            base=$((16#$hex))
+            for tok in $(grep -o -E "$re" "$LOG" | sort -u); do
+              off=$((16#${tok##*+0x}))
+              va=$(printf '0x%x' $((base + off)))
+              out=$(addr2line -f -C -e "$bin" "$va" 2>&1)
+              fn=$(printf '%s\n' "$out" | sed -n 1p)
+              loc=$(printf '%s\n' "$out" | sed -n 2p)
+              echo "$tok -> $fn $loc"
+              printf '%s\t%s\n' "$tok" "$fn" >> sym-map.tsv
+            done
+          }
+
+          {
+            echo "== runtime DLLs =="
+            ls -l "$CYGDLL" "$TESTDLL"
+            sha256sum "$CYGDLL" "$TESTDLL"
+            if [ -f "$LOG" ]; then
+              sym_tokens "$CYGDLL" 'msys-2\.0\.dll\+0x[0-9a-f]+'
+              sym_tokens "$EXE" 'dynsig-diag\.exe\+0x[0-9a-f]+'
+            else
+              echo "(missing: $LOG)"
+            fi
+          } 2>&1 | tee symbolized.txt
+
+          if [ -f "$LOG" ] && [ -s sym-map.tsv ]; then
+            awk -F'\t' 'NR == FNR { m[$1] = $2; next }
+              {
+                s = $0; extra = ""
+                while (match(s, /[A-Za-z0-9_.-]+\.(dll|exe)\+0x[0-9a-f]+/)) {
+                  tok = substr(s, RSTART, RLENGTH)
+                  if (tok in m) extra = extra " = " m[tok]
+                  s = substr(s, RSTART + RLENGTH)
+                }
+                print $0 extra
+              }' sym-map.tsv "$LOG" > dynsig-diag.sym.log
+          elif [ -f "$LOG" ]; then
+            cp "$LOG" dynsig-diag.sym.log
+          else
+            echo "(no log to annotate)" > dynsig-diag.sym.log
+          fi
+          true
+
+      - name: Print the test logs
+        if: always()
+        shell: msys2 {0}
+        run: |
+          cd x86_64-pc-cygwin/winsup/testsuite
+          for f in mingw/dynsig-diag.log symbolized.txt dynsig-diag.sym.log; do
+            echo "===== $f ====="
+            cat "$f" || echo "(missing: $f)"
+          done
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cygwin-testsuite-logs
+          path: |
+            x86_64-pc-cygwin/winsup/testsuite/mingw/dynsig-diag.log
+            x86_64-pc-cygwin/winsup/testsuite/symbolized.txt
+            x86_64-pc-cygwin/winsup/testsuite/dynsig-diag.sym.log
