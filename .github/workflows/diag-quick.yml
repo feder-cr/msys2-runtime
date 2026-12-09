@@ -1,0 +1,77 @@
+name: diag-quick
+
+on:
+  push:
+    branches: ['red-dynload-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quick:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: setup-msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel busybox cygutils
+
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          (cd winsup && ./autogen.sh)
+          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$GITHUB_SHA"
+          make -j8
+
+      - name: Install
+        shell: msys2 {0}
+        run: |
+          make DESTDIR="$(pwd)"/_dest install
+
+      - name: Build test programs
+        shell: msys2 {0}
+        run: |
+          make -C x86_64-pc-cygwin/winsup/testsuite -j8 \
+            CFLAGS="-O2 -pipe -ggdb -std=gnu99 -w" check_programs
+
+      - name: Run dynload-signal
+        shell: msys2 {0}
+        run: |
+          export PATH=/usr/bin:$WINDIR/system32
+          export MAKEFLAGS=-j8
+          export MSYS=winsymlinks:native
+          WINSUP=$PWD/x86_64-pc-cygwin/winsup
+          mkdir -p "$WINSUP/testsuite/testinst/etc"
+          test_root=$(cygpath -m "$WINSUP/testsuite/testinst")
+          fstab=$WINSUP/testsuite/testinst/etc/fstab
+          printf '%s / auto acl,override 0 0\n' "$test_root" > "$fstab"
+          printf 'none / cygdrive acl,posix=0 0 0\n' >> "$fstab"
+          cd "$WINSUP/testsuite"
+          make check AM_COLOR_TESTS=no TESTS="mingw/dynload-signal"
+
+      - name: Print the test logs
+        if: always()
+        shell: msys2 {0}
+        run: |
+          cd x86_64-pc-cygwin/winsup/testsuite
+          for f in mingw/dynload-signal.log test-suite.log; do
+            echo "===== $f ====="
+            cat "$f" || echo "(missing: $f)"
+          done
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cygwin-testsuite-logs
+          path: |
+            x86_64-pc-cygwin/winsup/testsuite/mingw/dynload-signal.log
+            x86_64-pc-cygwin/winsup/testsuite/mingw/dynload-signal.trs
+            x86_64-pc-cygwin/winsup/testsuite/test-suite.log
