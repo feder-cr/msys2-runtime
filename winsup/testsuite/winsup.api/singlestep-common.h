@@ -1,8 +1,10 @@
-/* Helpers for singlestep-timeout.c and singlestep-inflight.c.
+/* Helpers for singlestep-timeout.c, singlestep-inflight.c and
+   singlestep-other-handler.c.
 
-   Both tests exercise the single-step wait in _cygtls::interrupt_now().
-   The DLL has a one-shot test hook for each of them (see
-   singlestep_test_hook () in exceptions.cc).  The hook fires only if
+   These tests exercise the single-step wait in _cygtls::interrupt_now().
+   The DLL has a one-shot test hook for each of the first two (see
+   singlestep_test_hook () in exceptions.cc); a test that needs no hook
+   passes NULL.  The hook fires only if
    CYGWIN_TESTING and CYGWIN_TEST_SINGLESTEP are set, and the DLL reads both
    once at startup (initial_env () in dcrt0.cc) from the Win32 environment.
    A child made by fork () or by fork () and exec () does not get the POSIX
@@ -146,10 +148,12 @@ ss_wait_for_timeout (void)
 
 typedef void (*ss_scenario_t) (void);
 
-/* Parent: run the scenario in a child that has the hook enabled and decide
-   from its exit code.  Child ("child" argument): run the scenario.  The
-   scenario reports on stderr and by its exit code only.  Where there is no
-   hook (not x86_64), exit with 77, which automake takes as SKIP.  */
+/* Parent: run the scenario in a child that has the hook enabled (none if
+   HOOK is NULL) and decide from its exit code.  Child ("child" argument):
+   run the scenario.  The scenario reports on stderr and by its exit code
+   only.  Where there is no hook (not x86_64), or if the scenario exits with
+   77 because its precondition was not met, exit with 77, which automake
+   takes as SKIP.  */
 static int
 ss_main (int argc, char **argv, const char *name, const char *hook,
 	 ss_scenario_t scenario)
@@ -227,6 +231,8 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
 
   if (code == 0)
     printf ("PASS: %s: the child reported success\n", name);
+  else if (code == 77)
+    printf ("SKIP: %s: the child skipped (see above)\n", name);
   else if (code == 1)
     printf ("FAIL: %s: the child reported a failure (see above)\n", name);
   else if (code == 0x80000004)
@@ -235,6 +241,6 @@ ss_main (int argc, char **argv, const char *name, const char *hook,
     printf ("FAIL: %s: the child exited with code 0x%x\n", name,
 	    (unsigned) code);
   fflush (stdout);
-  return code != 0;
+  return code == 77 ? 77 : code != 0;
 #endif
 }

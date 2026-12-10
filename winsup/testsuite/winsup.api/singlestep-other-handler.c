@@ -12,6 +12,12 @@
    must still be delivered, although the target never enters the Cygwin DLL or
    any other DLL.
 
+   The scenario runs in a child, like the other single-step tests (see
+   singlestep-common.h), so that a crash of the child is not taken for a
+   pass.  No hook is needed.  The result is decided on values saved right
+   after the wait, before any call into Cygwin, where a pending signal could
+   arrive.
+
    The test skips (exit status 77) if the other handler did not consume a
    single step, and on targets other than x86_64.
 
@@ -20,42 +26,20 @@
    This software is a copyrighted work licensed under the terms of the
    Cygwin license.  Please consult the file "CYGWIN_LICENSE" for details. */
 
-#ifndef __x86_64__
-
-int
-main (void)
-{
-  return 77;
-}
-
-#else
-
-#include <pthread.h>
-#include <signal.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <windows.h>
+#include "singlestep-common.h"
 
 #define TRAP_FLAG 0x100
 
-/* Upper bound of the spin in main, in iterations of a volatile increment.
-   Assumed to be worth about 10 seconds or more.  */
-#define SPIN_LIMIT 6000000000ULL
-
-static volatile DWORD main_tid;
 static volatile LONG eaten;
-static volatile int spinning;
-static volatile sig_atomic_t delivered;
-static volatile unsigned long long spin;
-static pthread_t main_thread;
 
 /* Registered ahead of Cygwin's handler: consumes the first single step of
-   the main thread.  */
+   the target.  */
 static LONG CALLBACK
 eater (EXCEPTION_POINTERS *ep)
 {
   if (ep->ExceptionRecord->ExceptionCode == (DWORD) STATUS_SINGLE_STEP
-      && GetCurrentThreadId () == main_tid
+      && ss_tid != 0
+      && GetCurrentThreadId () == ss_tid
       && eaten == 0)
     {
       ep->ContextRecord->EFlags &= ~TRAP_FLAG;
@@ -66,71 +50,42 @@ eater (EXCEPTION_POINTERS *ep)
 }
 
 static void
-handler (int sig)
+scenario (void)
 {
-  delivered = 1;
-}
+  pthread_t t;
+  int delivered;
+  LONG ate;
 
-/* Sends the signal once main spins in its own code.  */
-static void *
-sender (void *arg)
-{
-  while (!spinning)
-    usleep (1000);
-  usleep (100000);
-  pthread_kill (main_thread, SIGUSR1);
-  return NULL;
+  if (!AddVectoredExceptionHandler (1, eater))
+    ss_report (0, "AddVectoredExceptionHandler failed: %u\n",
+	       (unsigned) GetLastError ());
+  if (!ss_start_target (&t))
+    ss_report (0, "cannot start the target thread\n");
+
+  pthread_kill (t, SIGUSR1);
+
+  /* The target only spins in its own code, and the wait uses Sleep (), so
+     nothing calls into Cygwin until both values are saved.  */
+  delivered = ss_wait_flag (&ss_signaled);
+  ate = eaten;
+
+  if (ate == 0)
+    {
+      fprintf (stderr, "SKIP: the single step was not consumed by the other"
+	       " handler\n");
+      exit (77);
+    }
+  if (!delivered)
+    /* The spinner never stops, so do not join it.  */
+    ss_report (0, "the signal was not delivered after another handler"
+	       " consumed the single step\n");
+  pthread_join (t, NULL);
+  ss_report (1, "the signal was delivered after another handler consumed"
+	     " the single step\n");
 }
 
 int
-main (void)
+main (int argc, char **argv)
 {
-  struct sigaction sa;
-  pthread_t t;
-
-  main_thread = pthread_self ();
-  main_tid = GetCurrentThreadId ();
-
-  sa.sa_handler = handler;
-  sigemptyset (&sa.sa_mask);
-  sa.sa_flags = 0;
-  if (sigaction (SIGUSR1, &sa, NULL) != 0)
-    {
-      fprintf (stderr, "FAIL: sigaction failed\n");
-      return 1;
-    }
-  if (!AddVectoredExceptionHandler (1, eater))
-    {
-      fprintf (stderr, "FAIL: AddVectoredExceptionHandler failed\n");
-      return 1;
-    }
-  if (pthread_create (&t, NULL, sender, NULL) != 0)
-    {
-      fprintf (stderr, "FAIL: pthread_create failed\n");
-      return 1;
-    }
-
-  /* Only application code from here until the signal arrives: no call into
-     the Cygwin DLL or into a Windows DLL.  */
-  spinning = 1;
-  while (!delivered && spin < SPIN_LIMIT)
-    spin++;
-
-  pthread_join (t, NULL);
-  if (eaten == 0)
-    {
-      printf ("SKIP: the single step was not consumed by the other "
-	      "handler\n");
-      return 77;
-    }
-  if (!delivered)
-    {
-      fprintf (stderr, "FAIL: SIGUSR1 not delivered after another handler "
-	       "consumed the single step\n");
-      return 1;
-    }
-  printf ("PASS: SIGUSR1 delivered after another handler consumed the "
-	  "single step\n");
-  return 0;
+  return ss_main (argc, argv, "singlestep-other-handler", NULL, scenario);
 }
-#endif
