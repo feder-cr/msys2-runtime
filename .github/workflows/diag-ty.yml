@@ -1,15 +1,15 @@
 name: diag-ty
 
-# Diagnostic workflow: runs small signal delivery probes against DLLs built
-# from branches of this repository.
+# Diagnostic workflow: compares the latency of a signal between DLLs that
+# earlier runs of this workflow built.
 
 on:
   push:
-    branches: ['diag-ty-*']
-  workflow_dispatch:
+    branches: ['diag-ty-latency']
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   compile:
@@ -23,77 +23,23 @@ jobs:
           msystem: MSYS
           update: true
           install: gcc
-      - name: Compile the probes
+      - name: Compile the probe
         shell: msys2 {0}
         run: |
           mkdir -p bin
-          uname -r
-          for t in .github/diag-ty/*.c; do
-            gcc -O2 -g -static-libgcc -Wall -o "bin/$(basename "$t" .c).exe" "$t" -lpthread
-          done
-          ls -l bin
+          gcc -O2 -g -static-libgcc -Wall -o bin/p-latency.exe .github/diag-ty/p-latency.c -lpthread
       - uses: actions/upload-artifact@v7
         with:
-          name: probes
+          name: probe-latency
           path: bin/*.exe
 
-  build:
-    name: build ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        name: [takashi-v1-nested, takashi-v1-redirect]
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - name: Checkout the source to build
-        uses: actions/checkout@v7
-        with:
-          path: src
-          ref: ${{ matrix.name }}
-
-      - name: setup-msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MSYS
-          update: true
-          install: git msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel
-
-      - name: Build
-        shell: msys2 {0}
-        working-directory: src
-        run: |
-          git log -1 --format='building %H %s'
-          (cd winsup && ./autogen.sh)
-          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$(git rev-parse HEAD)"
-          make -j8
-
-      - name: Install
-        shell: msys2 {0}
-        working-directory: src
-        run: |
-          make DESTDIR="$(pwd)"/_dest install
-          mkdir -p ../dll
-          cp _dest/usr/bin/msys-2.0.dll ../dll/msys-2.0.dll
-          ls -l ../dll
-
-      - name: Upload the DLL
-        uses: actions/upload-artifact@v7
-        with:
-          name: dll-${{ matrix.name }}
-          path: dll/msys-2.0.dll
-
-  variants:
-    needs: [compile, build]
-    # A variant whose build failed has no artifact: its job fails at the
-    # download and the other variants go on.
-    if: ${{ !cancelled() && needs.compile.result == 'success' }}
-    name: variant ${{ matrix.dll }} ${{ matrix.runner }}
+  latency:
+    needs: compile
+    name: latency ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         runner: [windows-latest, windows-11-arm]
-        dll: [takashi-v1-nested, takashi-v1-redirect]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -102,13 +48,32 @@ jobs:
           sparse-checkout: .github/diag-ty
       - uses: actions/download-artifact@v8
         with:
-          name: probes
-          path: probes
+          name: probe-latency
+          path: probe
       - uses: actions/download-artifact@v8
         with:
-          name: dll-${{ matrix.dll }}
-          path: dll
-      - name: Run the probes
+          name: dll-takashi-v1
+          path: dll/1-series
+          run-id: 50937776321
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dll-takashi-v1-nested
+          path: dll/2-nested
+          run-id: 50941012472
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dll-takashi-v1-redirect
+          path: dll/3-redirect
+          run-id: 50941012472
+          github-token: ${{ github.token }}
+      - name: Add the DLL of the installed Git for Windows
         shell: pwsh
         run: |
-          .github\diag-ty\run.ps1 -Exes "$PWD\probes" -Dll "$PWD\dll\msys-2.0.dll" -Label "${{ matrix.dll }}"
+          New-Item -ItemType Directory -Force dll\0-installed | Out-Null
+          Copy-Item 'C:\Program Files\Git\usr\bin\msys-2.0.dll' dll\0-installed
+      - name: Measure
+        shell: pwsh
+        run: |
+          .github\diag-ty\lat.ps1 -Exe "$PWD\probe\p-latency.exe" -Dlls "$PWD\dll"
