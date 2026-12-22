@@ -17,6 +17,10 @@
 #include <unistd.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <sys/cygwin.h>
+
+/* Windows exit code of the child wait_child() waited for last. */
+static DWORD last_winexit;
 
 static inline long
 now_ms (void)
@@ -48,23 +52,35 @@ static inline int
 wait_child (pid_t pid, int *status, long limit_ms)
 {
   long end = now_ms () + limit_ms;
+  DWORD winpid = (DWORD) cygwin_internal (CW_CYGWIN_PID_TO_WINPID, pid);
+  HANDLE h = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, winpid);
+  int ret = -1;
 
   *status = -1;
+  last_winexit = (DWORD) -1;
   while (now_ms () < end)
     {
       pid_t r = waitpid (pid, status, WNOHANG);
 
-      if (r == pid)
-	return 0;
-      if (r < 0 && errno != EINTR)
-	return 0;
+      if (r == pid || (r < 0 && errno != EINTR))
+	{
+	  ret = 0;
+	  goto out;
+	}
       usleep (5000);
     }
   kill (pid, SIGKILL);
   end = now_ms () + 1000;
   while (now_ms () < end && waitpid (pid, status, WNOHANG) != pid)
     usleep (5000);
-  return -1;
+out:
+  if (h)
+    {
+      WaitForSingleObject (h, 1000);
+      GetExitCodeProcess (h, &last_winexit);
+      CloseHandle (h);
+    }
+  return ret;
 }
 
 static inline int

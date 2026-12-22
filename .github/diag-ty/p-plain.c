@@ -72,7 +72,8 @@ main (void)
   hang = run_child (scenario, &status, 40000);
   pass = !hang && status == 0 && st->done && st->delivered == SIGNALS;
   printf ("RESULT p-plain loop %s %sstatus=0x%x sent=%ld delivered=%ld/%d "
-	  "total_ms=%ld\n", pass ? "PASS" : "FAIL", hang ? "HANG " : "",
-	  status, st->sent, st->delivered, SIGNALS, st->ms);
+	  "total_ms=%ld winexit=0x%lx\n", pass ? "PASS" : "FAIL", hang ? "HANG " : "",
+	  status, (long) st->sent, (long) st->delivered, SIGNALS, (long) st->ms,
+	  (unsigned long) last_winexit);
   return pass ? 0 : 1;
 }

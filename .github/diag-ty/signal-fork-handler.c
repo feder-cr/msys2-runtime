@@ -9,6 +9,7 @@ struct state
 {
   volatile LONG delivered, waited, grandchild_hang;
   volatile int grandchild_status, fork_errno;
+  volatile DWORD grandchild_winexit;
 };
 
 static struct state *st;
@@ -54,6 +55,7 @@ scenario (void)
     _exit (3);
   st->grandchild_hang = wait_child (fork_ret, &status, 3000) != 0;
   st->grandchild_status = status;
+  st->grandchild_winexit = last_winexit;
   st->waited = 1;
   _exit (0);
 }
@@ -75,10 +77,12 @@ main (void)
 	   && !st->grandchild_hang && st->grandchild_status == 0;
       passed += ok;
       printf ("INFO signal-fork-handler round %d %s %sparent_status=0x%x "
-	      "delivered=%ld waited=%ld fork_errno=%d %sfork_child_status=0x%x\n",
+	      "delivered=%ld waited=%ld fork_errno=%d %sfork_child_status=0x%x "
+	      "fork_child_winexit=0x%lx\n",
 	      i, ok ? "ok" : "bad", hang ? "HANG " : "", status,
-	      st->delivered, st->waited, st->fork_errno,
-	      st->grandchild_hang ? "HANG " : "", st->grandchild_status);
+	      (long) st->delivered, (long) st->waited, st->fork_errno,
+	      st->grandchild_hang ? "HANG " : "", st->grandchild_status,
+	      (unsigned long) st->grandchild_winexit);
     }
   printf ("RESULT signal-fork-handler fork %s passed=%d/%d\n",
 	  passed == ROUNDS ? "PASS" : "FAIL", passed, ROUNDS);

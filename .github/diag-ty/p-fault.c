@@ -106,8 +106,9 @@ main (void)
   hang = run_child (scenario, &status, 40000);
   pass = !hang && status == 0 && st->done && st->delivered == SIGNALS;
   printf ("RESULT p-fault fault-loop %s %sstatus=0x%x sent=%ld "
-	  "delivered=%ld/%d faults=%ld faults_with_tf=%ld\n",
-	  pass ? "PASS" : "FAIL", hang ? "HANG " : "", status, st->sent,
-	  st->delivered, SIGNALS, st->faults, st->faults_tf);
+	  "delivered=%ld/%d faults=%ld faults_with_tf=%ld winexit=0x%lx\n",
+	  pass ? "PASS" : "FAIL", hang ? "HANG " : "", status, (long) st->sent,
+	  (long) st->delivered, SIGNALS, (long) st->faults, (long) st->faults_tf,
+	  (unsigned long) last_winexit);
   return pass ? 0 : 1;
 }

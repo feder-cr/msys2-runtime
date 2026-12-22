@@ -72,15 +72,15 @@ scenario (void)
   signal (SIGUSR1, on_signal);
   AddVectoredExceptionHandler (1, app_handler);
   if (pthread_create (&t, NULL, target, NULL))
-    _exit (2);
+    _exit (12);
   if (!wait_for (&ready, 1, 3000))
-    _exit (3);
+    _exit (13);
   usleep (100000);
   pthread_kill (t, SIGUSR1);
   if (!wait_for (&st->delivered, 1, 3000))
     stop_flag = 1;		/* lost: let the target finish */
   if (pthread_join (t, NULL))
-    _exit (4);
+    _exit (14);
   st->joined = 1;
 }
 
@@ -113,9 +113,10 @@ main (void)
 	  ++failed;
 	}
       printf ("RESULT singlestep-nested-handler %s %s %sstatus=0x%x steps=%ld "
-	      "nested=%ld delivered=%ld left_loop=%ld joined=%ld\n",
+	      "nested=%ld delivered=%ld left_loop=%ld joined=%ld winexit=0x%lx\n",
 	      name[continued], verdict, hang ? "HANG " : "", status,
-	      st->steps, st->nested, st->delivered, st->left_loop, st->joined);
+	      (long) st->steps, (long) st->nested, (long) st->delivered,
+	      (long) st->left_loop, (long) st->joined, (unsigned long) last_winexit);
     }
   return failed ? 1 : skipped == 2 ? 77 : 0;
 }

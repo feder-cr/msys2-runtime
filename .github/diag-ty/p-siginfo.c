@@ -154,8 +154,9 @@ main (void)
 	  (unsigned long long) st->example.rsp,
 	  (unsigned long long) st->example.resume_rsp);
   printf ("RESULT p-siginfo rip %s %sstatus=0x%x sent=%ld delivered=%ld/%d "
-	  "rip_in_loop=%ld stepped=%ld rip_equals_resume=%ld\n",
-	  pass ? "PASS" : "FAIL", hang ? "HANG " : "", status, st->sent,
-	  st->delivered, SIGNALS, st->inside, st->stepped, st->equal);
+	  "rip_in_loop=%ld stepped=%ld rip_equals_resume=%ld winexit=0x%lx\n",
+	  pass ? "PASS" : "FAIL", hang ? "HANG " : "", status, (long) st->sent,
+	  (long) st->delivered, SIGNALS, (long) st->inside, (long) st->stepped,
+	  (long) st->equal, (unsigned long) last_winexit);
   return pass ? 0 : 1;
 }
