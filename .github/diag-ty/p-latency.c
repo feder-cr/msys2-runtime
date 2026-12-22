@@ -5,6 +5,12 @@
 
 #define SIGNALS 3000
 
+struct state
+{
+  volatile LONG sent, delivered, done;
+};
+
+static struct state *st;
 static volatile LONG ready, handled;
 static volatile int quit;
 static volatile LONGLONG t_handler;
@@ -24,6 +30,7 @@ on_signal (int sig)
 {
   t_handler = qpc ();
   InterlockedIncrement (&handled);
+  st->delivered++;
 }
 
 static void *
@@ -54,6 +61,7 @@ measure (pthread_t t, const char *name, double gap_us)
       LONG before = handled;
       LONGLONG t0 = qpc (), t1, limit;
 
+      st->sent++;
       pthread_kill (t, SIGUSR1);
       t1 = qpc ();
       limit = t1 + (LONGLONG) (3 * freq);
@@ -91,22 +99,35 @@ measure (pthread_t t, const char *name, double gap_us)
 	  late, ret[n / 2]);
 }
 
-int
-main (void)
+static void
+scenario (void)
 {
   LARGE_INTEGER f;
   pthread_t t;
 
-  print_runtime ("p-latency");
   QueryPerformanceFrequency (&f);
   freq = f.QuadPart;
   signal (SIGUSR1, on_signal);
   if (pthread_create (&t, NULL, target, NULL) || !wait_for (&ready, 1, 3000))
-    return 2;
+    _exit (2);
   usleep (100000);
   measure (t, "at-once", 0);
   measure (t, "gap", 200);
   quit = 1;
   pthread_join (t, NULL);
+  st->done = 1;
+}
+
+int
+main (void)
+{
+  int status, hang;
+
+  print_runtime ("p-latency");
+  st = shared_page ();
+  hang = run_child (scenario, &status, 50000);
+  printf ("END %s sent=%ld delivered=%ld status=0x%x winexit=0x%lx\n",
+	  hang ? "HANG" : st->done ? "complete" : "DIED", (long) st->sent,
+	  (long) st->delivered, status, (unsigned long) last_winexit);
   return 0;
 }
