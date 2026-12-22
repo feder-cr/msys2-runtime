@@ -1,79 +1,74 @@
 name: diag-ty
 
-# Diagnostic workflow: compares the latency of a signal between DLLs that
-# earlier runs of this workflow built.
+# Diagnostic workflow: repeats one stress test of the Cygwin CI against DLLs
+# that earlier runs of the CI built.
 
 on:
   push:
-    branches: ['diag-ty-latency']
+    branches: ['diag-ty-stress']
 
 permissions:
   contents: read
   actions: read
 
 jobs:
-  compile:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/diag-ty
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MSYS
-          update: true
-          install: gcc
-      - name: Compile the probe
-        shell: msys2 {0}
-        run: |
-          mkdir -p bin
-          gcc -O2 -g -static-libgcc -Wall -o bin/p-latency.exe .github/diag-ty/p-latency.c -lpthread
-      - uses: actions/upload-artifact@v7
-        with:
-          name: probe-latency
-          path: bin/*.exe
-
-  latency:
-    needs: compile
-    name: latency ${{ matrix.runner }}
+  stress:
+    name: ${{ matrix.test }} ${{ matrix.runner }} shard ${{ matrix.shard }}
     strategy:
       fail-fast: false
       matrix:
         runner: [windows-latest, windows-11-arm]
+        shard: [1, 2]
+        test: [sigrt]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
+      - run: git config --global core.autocrlf input
       - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/diag-ty
+      - name: Install Cygwin
+        id: cygwin-install
+        uses: cygwin/cygwin-install-action@master
+        with:
+          platform: x86_64
+          packages: |
+            procps-ng
+            stress-ng
+      # main plus a test, no change to the DLL
       - uses: actions/download-artifact@v8
         with:
-          name: probe-latency
-          path: probe
-      - uses: actions/download-artifact@v8
-        with:
-          name: dll-takashi-v1
-          path: dll/1-series
-          run-id: 50937776321
+          name: cygwin-install-x86_64
+          path: dl/1-main
+          run-id: 50941244477
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v8
         with:
-          name: dll-takashi-v1-nested
-          path: dll/2-nested
-          run-id: 50941012472
+          name: cygwin-install-x86_64
+          path: dl/2-series
+          run-id: 50939064586
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v8
         with:
-          name: dll-takashi-v1-redirect
-          path: dll/3-redirect
-          run-id: 50941012472
+          name: cygwin-install-x86_64
+          path: dl/3-final
+          run-id: 50941382343
           github-token: ${{ github.token }}
-      - name: Add the DLL of the installed Git for Windows
+      - name: Collect the DLLs
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dll\0-installed | Out-Null
-          Copy-Item 'C:\Program Files\Git\usr\bin\msys-2.0.dll' dll\0-installed
-      - name: Measure
+          foreach ($n in '1-main', '2-series', '3-final') {
+            New-Item -ItemType Directory -Force "dll\$n" | Out-Null
+            Copy-Item "dl\$n\bin\cygwin1.dll" "dll\$n"
+            Write-Host "$n $((Get-FileHash "dll\$n\cygwin1.dll").Hash)"
+          }
+      - name: Repeat the test
         shell: pwsh
         run: |
-          .github\diag-ty\lat.ps1 -Exe "$PWD\probe\p-latency.exe" -Dlls "$PWD\dll"
+          .github\diag-ty\stress.ps1 -Root '${{ steps.cygwin-install.outputs.root }}' -Dlls "$PWD\dll" -Test ${{ matrix.test }} -Rounds 40
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: stress-${{ matrix.test }}-${{ matrix.runner }}-${{ matrix.shard }}
+          path: logs
+          if-no-files-found: ignore
