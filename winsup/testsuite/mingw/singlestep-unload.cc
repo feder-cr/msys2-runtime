@@ -7,11 +7,11 @@
    details.
 
    Test that the vectored exception handler installed on first signal
-   delivery is removed when a dynamically loaded cygwin1.dll is unloaded
+   delivery is removed when a dynamically loaded msys-2.0.dll is unloaded
    with FreeLibrary().  No Cygwin test hooks are needed.
 
-   This is a MinGW program like cygload.cc.  The child loads cygwin1.dll
-   with LoadLibrary(), initializes it with cygwin_dll_init() and triggers a
+   This is a MinGW program like cygload.cc.  The child loads msys-2.0.dll
+   with LoadLibrary(), initializes it with msys_dll_init() and triggers a
    real signal delivery, which registers Cygwin's permanent VEH.  After
    FreeLibrary() it throws a C++ exception.  On x86_64 that enters the
    Windows exception dispatcher through RaiseException(), which calls every
@@ -20,7 +20,7 @@
    violation.  Otherwise the exception is caught and the child exits with
    status 0.
 
-   Usage: singlestep-unload [-cygwin cygwin1.dll]
+   Usage: singlestep-unload [-cygwin msys-2.0.dll]
    The parent forks a child process (by CreateProcess) so the parent can
    report a crash of the child as a test failure.  Exit status 0 is a pass,
    1 a failure, 2 a setup error.  */
@@ -60,7 +60,7 @@ target (void *arg)
 
 extern "C" int mainCRTStartup ();
 
-/* cygwin_dll_init() sets up _cygtls at the top of the stack.  Reserve 32K
+/* msys_dll_init() sets up _cygtls at the top of the stack.  Reserve 32K
    in the entry point's frame so that cygtls lands in this padding and not
    in the frames of main() and its callees.  mainCRTStartup() exits the
    process, so we do not return through this frame.  */
@@ -91,10 +91,10 @@ child (const char *dll)
       return 2;
     }
 
-  init_fn dll_init = (init_fn) (void *) GetProcAddress (h, "cygwin_dll_init");
+  init_fn dll_init = (init_fn) (void *) GetProcAddress (h, "msys_dll_init");
   if (!dll_init)
     {
-      fprintf (stderr, "cannot find cygwin_dll_init\n");
+      fprintf (stderr, "cannot find msys_dll_init\n");
       return 2;
     }
   dll_init ();
@@ -234,10 +234,10 @@ main (int argc, char **argv)
     return parent (self, argv[2]);
   if (argc != 1)
     {
-      fprintf (stderr, "Usage: %s [-cygwin cygwin1.dll]\n", argv[0]);
+      fprintf (stderr, "Usage: %s [-cygwin msys-2.0.dll]\n", argv[0]);
       return 2;
     }
 
-  /* Default: cygwin1.dll found in the PATH first. */
-  return parent (self, "cygwin1.dll");
+  /* Default: msys-2.0.dll found in the PATH first. */
+  return parent (self, "msys-2.0.dll");
 }
