@@ -17,11 +17,12 @@ foreach ($round in 1..$Rounds) {
     }
     $log = "logs\$Test-$n-$round.txt"
     cmd /c "`"$Root\bin\bash.exe`" --noprofile --norc -o igncr $script $Test > $log 2>&1"
+    Start-Sleep -Milliseconds 1200  # the watchdog of cygstress is still leaving
     $txt = @(Get-Content $log)
     $fail = @($txt | Where-Object { $_ -match "^>>> FAILURE: \S+ $Test " })
     $fatal = @($txt | Where-Object { $_ -match 'fatal error|\*\*\*' } | ForEach-Object { $_.Trim() } | Select-Object -First 3)
     if ($fail) { $bad[$n]++; $r = "FAIL " + ($fail[0] -replace '^[^(]*', '') }
-    elseif ($txt -match '^>>> SUCCESS') { $ok[$n]++; $r = 'ok'; Remove-Item $log }
+    elseif ($txt -match '^>>> SUCCESS') { $ok[$n]++; $r = 'ok' }
     else { $bad[$n]++; $r = 'NO RESULT' }
     $l = "RES $Test dll=$n round=$round $r $($fatal -join ' | ')"
     Write-Host $l
