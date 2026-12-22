@@ -1,8 +1,7 @@
 name: diag-ty
 
-# Diagnostic workflow: runs small signal delivery probes against released
-# msys-2.0.dll packages and against DLLs built from branches of this
-# repository.
+# Diagnostic workflow: runs small signal delivery probes against DLLs built
+# from branches of this repository.
 
 on:
   push:
@@ -38,55 +37,12 @@ jobs:
           name: probes
           path: bin/*.exe
 
-  released:
-    needs: compile
-    name: released ${{ matrix.version }} ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [windows-latest]
-        version: ['3.6.2-2', '3.6.4-2', '3.6.12-1']
-        include:
-          - runner: windows-11-arm
-            version: '3.6.12-1'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/diag-ty
-      - uses: actions/download-artifact@v8
-        with:
-          name: probes
-          path: probes
-      - name: Fetch the released DLL
-        shell: pwsh
-        env:
-          VERSION: ${{ matrix.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'pkg'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          $pkg = "$dir\runtime.pkg.tar.zst"
-          curl.exe -fsSL --retry 3 -o $pkg "https://repo.msys2.org/msys/x86_64/msys2-runtime-$env:VERSION-x86_64.pkg.tar.zst"
-          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
-          tar -xf $pkg -C $dir usr/bin/msys-2.0.dll
-          if ($LASTEXITCODE -ne 0) {
-            7z x $pkg "-o$dir" -y | Out-Null
-            tar -xf "$dir\runtime.pkg.tar" -C $dir usr/bin/msys-2.0.dll
-          }
-          if (-not (Test-Path "$dir\usr\bin\msys-2.0.dll")) { throw 'no DLL in the package' }
-      - name: Run the probes
-        shell: pwsh
-        run: |
-          .github\diag-ty\run.ps1 -Exes "$PWD\probes" -Dll "$env:RUNNER_TEMP\pkg\usr\bin\msys-2.0.dll" -Label "released-${{ matrix.version }}"
-
   build:
     name: build ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        name: [fix-singlestep-timeout, takashi-v1, takashi-v1-nested, takashi-v1-redirect]
+        name: [takashi-v1-nested, takashi-v1-redirect]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -136,13 +92,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-latest]
-        dll: [fix-singlestep-timeout, takashi-v1, takashi-v1-nested, takashi-v1-redirect]
-        include:
-          - runner: windows-11-arm
-            dll: takashi-v1
-          - runner: windows-11-arm
-            dll: takashi-v1-redirect
+        runner: [windows-latest, windows-11-arm]
+        dll: [takashi-v1-nested, takashi-v1-redirect]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
