@@ -1,0 +1,163 @@
+name: diag-ty
+
+# Diagnostic workflow: runs small signal delivery probes against released
+# msys-2.0.dll packages and against DLLs built from branches of this
+# repository.
+
+on:
+  push:
+    branches: ['diag-ty-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/diag-ty
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: gcc
+      - name: Compile the probes
+        shell: msys2 {0}
+        run: |
+          mkdir -p bin
+          uname -r
+          for t in .github/diag-ty/*.c; do
+            gcc -O2 -g -static-libgcc -Wall -o "bin/$(basename "$t" .c).exe" "$t" -lpthread
+          done
+          ls -l bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: probes
+          path: bin/*.exe
+
+  released:
+    needs: compile
+    name: released ${{ matrix.version }} ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+        version: ['3.6.2-2', '3.6.4-2', '3.6.12-1']
+        include:
+          - runner: windows-11-arm
+            version: '3.6.12-1'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/diag-ty
+      - uses: actions/download-artifact@v8
+        with:
+          name: probes
+          path: probes
+      - name: Fetch the released DLL
+        shell: pwsh
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'pkg'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $pkg = "$dir\runtime.pkg.tar.zst"
+          curl.exe -fsSL --retry 3 -o $pkg "https://repo.msys2.org/msys/x86_64/msys2-runtime-$env:VERSION-x86_64.pkg.tar.zst"
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          tar -xf $pkg -C $dir usr/bin/msys-2.0.dll
+          if ($LASTEXITCODE -ne 0) {
+            7z x $pkg "-o$dir" -y | Out-Null
+            tar -xf "$dir\runtime.pkg.tar" -C $dir usr/bin/msys-2.0.dll
+          }
+          if (-not (Test-Path "$dir\usr\bin\msys-2.0.dll")) { throw 'no DLL in the package' }
+      - name: Run the probes
+        shell: pwsh
+        run: |
+          .github\diag-ty\run.ps1 -Exes "$PWD\probes" -Dll "$env:RUNNER_TEMP\pkg\usr\bin\msys-2.0.dll" -Label "released-${{ matrix.version }}"
+
+  build:
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [fix-singlestep-timeout, takashi-v1, takashi-v1-nested, takashi-v1-redirect]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the source to build
+        uses: actions/checkout@v7
+        with:
+          path: src
+          ref: ${{ matrix.name }}
+
+      - name: setup-msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: git msys2-devel base-devel autotools cocom diffutils gcc gettext-devel libiconv-devel make mingw-w64-cross-crt mingw-w64-cross-gcc mingw-w64-cross-zlib perl zlib-devel xmlto docbook-xsl libzstd-devel
+
+      - name: Build
+        shell: msys2 {0}
+        working-directory: src
+        run: |
+          git log -1 --format='building %H %s'
+          (cd winsup && ./autogen.sh)
+          ./configure --disable-dependency-tracking --with-msys2-runtime-commit="$(git rev-parse HEAD)"
+          make -j8
+
+      - name: Install
+        shell: msys2 {0}
+        working-directory: src
+        run: |
+          make DESTDIR="$(pwd)"/_dest install
+          mkdir -p ../dll
+          cp _dest/usr/bin/msys-2.0.dll ../dll/msys-2.0.dll
+          ls -l ../dll
+
+      - name: Upload the DLL
+        uses: actions/upload-artifact@v7
+        with:
+          name: dll-${{ matrix.name }}
+          path: dll/msys-2.0.dll
+
+  variants:
+    needs: [compile, build]
+    # A variant whose build failed has no artifact: its job fails at the
+    # download and the other variants go on.
+    if: ${{ !cancelled() && needs.compile.result == 'success' }}
+    name: variant ${{ matrix.dll }} ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+        dll: [fix-singlestep-timeout, takashi-v1, takashi-v1-nested, takashi-v1-redirect]
+        include:
+          - runner: windows-11-arm
+            dll: takashi-v1
+          - runner: windows-11-arm
+            dll: takashi-v1-redirect
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/diag-ty
+      - uses: actions/download-artifact@v8
+        with:
+          name: probes
+          path: probes
+      - uses: actions/download-artifact@v8
+        with:
+          name: dll-${{ matrix.dll }}
+          path: dll
+      - name: Run the probes
+        shell: pwsh
+        run: |
+          .github\diag-ty\run.ps1 -Exes "$PWD\probes" -Dll "$PWD\dll\msys-2.0.dll" -Label "${{ matrix.dll }}"
