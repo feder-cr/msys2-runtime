@@ -48,8 +48,11 @@ check_PROGRAMS = \
 	winsup.api/semtest \
 	winsup.api/shmtest \
 	winsup.api/sigchld \
+	winsup.api/signal-fork-handler \
 	winsup.api/signal-into-win32-api \
+	winsup.api/singlestep-fault \
 	winsup.api/singlestep-inflight \
+	winsup.api/singlestep-nested-handler \
 	winsup.api/singlestep-other-handler \
 	winsup.api/singlestep-timeout \
 	winsup.api/systemcall \
