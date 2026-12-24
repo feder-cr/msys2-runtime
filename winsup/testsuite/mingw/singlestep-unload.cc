@@ -99,12 +99,6 @@ child (const char *dll)
     }
   dll_init ();
 
-  /* The signal thread is created by an APC queued on this thread during
-     sigproc_init() and only starts when this thread does an alertable
-     wait.  Give the queued APC a chance to run and the thread to start. */
-  for (int i = 0; i < 100; i++)
-    SleepEx (1, TRUE);
-
   signal_fn sig_func = (signal_fn) (void *) GetProcAddress (h, "signal");
   pthread_create_fn pc =
     (pthread_create_fn) (void *) GetProcAddress (h, "pthread_create");
